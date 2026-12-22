@@ -137,7 +137,7 @@ export async function conflictMarkers(dir: string, files: string[]): Promise<str
 /** Each path git would commit now with its two status letters; throws when git can't tell (a commit must not guess). */
 async function statusEntries(dir: string): Promise<{ xy: string; path: string }[]> {
   const r = await git(dir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], LONG_MS);
-  if (r.code !== 0) throw new Error(`커밋 실패 (git status): ${gitError(r, LONG_MS)}`);
+  if (r.code !== 0) throw new Error(`작업 폴더의 변경을 확인하지 못했어요 (git status): ${gitError(r, LONG_MS)}`);
   return r.stdout
     .split('\0')
     .filter((e) => e.length > 3)
@@ -153,7 +153,26 @@ export async function uncommittedPaths(wt: string, keep?: Map<string, string>): 
   if (!keep?.size) return entries.map((e) => e.path);
   const kept = entries.filter((e) => keep.has(e.path));
   const now = await fingerprints(wt, kept.map((e) => e.path));
-  return entries.filter((e) => !(keep.has(e.path) && now.get(e.path) === keep.get(e.path))).map((e) => e.path);
+  // A separately staged edit may differ from what's on disk, even if the file on disk still matches setup.
+  return entries.filter((e) => ![' ', '?'].includes(e.xy[0]) || !(keep.has(e.path) && now.get(e.path) === keep.get(e.path))).map((e) => e.path);
+}
+
+export interface MergeState {
+  commit: string;
+  paths: string[];
+  edits: string;
+}
+
+/** Recheck the exact edits a user agreed to drop, including new content at an already confirmed path. */
+export async function mergeState(dir: string, branch: string, keep?: Map<string, string>): Promise<MergeState> {
+  const [current, commit, paths] = await Promise.all([currentBranch(dir), headCommit(dir), uncommittedPaths(dir, keep)]);
+  if (!commit || current !== branch) throw new Error(`작업 폴더가 작업 브랜치(${branch})에 있는지 확인해 주세요: ${dir}`);
+  if (!paths.length) return { commit, paths, edits: '' };
+  const staged = await git(dir, ['diff', '--cached', '--raw', '--no-abbrev', '-z', '--no-renames']);
+  if (staged.code !== 0) throw new Error(`스테이징된 수정을 확인하지 못했어요: ${gitError(staged, 60000)}`);
+  const files = await fingerprints(dir, paths);
+  const edits = createHash('sha256').update(staged.stdout).update(JSON.stringify([...files])).digest('hex');
+  return { commit, paths, edits };
 }
 
 /** Paths in groups short enough for one command line. */
@@ -176,12 +195,8 @@ function batches(paths: string[], max = 12000): string[][] {
 
 /** Paths git would commit in a working tree now: new, changed or deleted, relative with forward slashes. */
 export async function changedPaths(dir: string): Promise<string[]> {
-  const r = await git(dir, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], LONG_MS);
-  if (r.code !== 0) return [];
-  return r.stdout
-    .split('\0')
-    .filter((e) => e.length > 3)
-    .map((e) => e.slice(3));
+  // An unknown list must never become an empty list of files to protect from a commit.
+  return (await statusEntries(dir)).map((e) => e.path);
 }
 
 /**
@@ -351,6 +366,14 @@ export async function mergeBranch(repo: string, branch: string, message: string)
   if (mh.code !== 0) return { ok: false, aborted: false, output: out };
   await git(repo, ['merge', '--abort']);
   return { ok: false, aborted: true, output: out };
+}
+
+/** Once a merge has landed, leave a folder Git refuses to remove alone. Never force-delete a branch that moved. */
+export async function removeMergedWorktree(repo: string, dir: string, branch: string, dirty: boolean): Promise<void> {
+  const rm = await git(repo, ['worktree', 'remove', ...(dirty ? ['--force'] : []), dir], LONG_MS);
+  if (rm.code !== 0) throw new Error(gitError(rm, LONG_MS));
+  const del = await git(repo, ['branch', '-d', branch]);
+  if (del.code !== 0) throw new Error(gitError(del, 60000));
 }
 
 /**

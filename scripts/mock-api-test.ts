@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { ApiDriver } from '../src/core/api-driver';
+import { Room } from '../src/core/room';
 import type { AgentProfile, DriverEvents } from '../src/core/types';
 
 const dir = path.join(os.tmpdir(), 'agentide-mock-api');
@@ -29,6 +30,10 @@ function readBody(req: http.IncomingMessage): Promise<any> {
 }
 
 const seen: { openai: any[]; anthropic: { headers: http.IncomingHttpHeaders; body: any }[] } = { openai: [], anthropic: [] };
+const batch = [
+  { id: 'one', name: 'run_command', input: { command: 'echo permission-test' } },
+  { id: 'two', name: 'write_file', input: { path: 'out.txt', content: 'second tool' } },
+];
 
 const server = http.createServer(async (req, res) => {
   const body = await readBody(req);
@@ -37,7 +42,10 @@ const server = http.createServer(async (req, res) => {
     seen.openai.push(body);
     const last = body.messages[body.messages.length - 1];
     const wantsWrite = JSON.stringify(body.messages).includes('WRITE_TEST');
-    if (last.role === 'user') {
+    if (last.role === 'user' && body.model === 'batch') {
+      const tool_calls = batch.map(({ id, name, input }) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(input) } }));
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls } }] }));
+    } else if (last.role === 'user') {
       const call = wantsWrite
         ? { id: 'call_w', type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: 'out.txt', content: 'written' }) } }
         : { id: 'call_1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'hello.txt' }) } };
@@ -52,7 +60,9 @@ const server = http.createServer(async (req, res) => {
     const last = body.messages[body.messages.length - 1];
     const isToolResult = Array.isArray(last.content) && last.content[0]?.type === 'tool_result';
     const base = { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 5 } };
-    if (!isToolResult) {
+    if (!isToolResult && body.model === 'batch') {
+      res.end(JSON.stringify({ ...base, stop_reason: 'tool_use', content: batch.map((tool) => ({ type: 'tool_use', ...tool })) }));
+    } else if (!isToolResult) {
       res.end(JSON.stringify({ ...base, stop_reason: 'tool_use', content: [{ type: 'text', text: '파일을 볼게.' }, { type: 'tool_use', id: 'toolu_1', name: 'list_files', input: { path: '.' } }] }));
     } else {
       res.end(JSON.stringify({ ...base, stop_reason: 'end_turn', content: [{ type: 'text', text: `목록 받음: ${String(last.content[0].content).split('\n').length}줄` }] }));
@@ -141,6 +151,48 @@ const noop = () => undefined;
   key = 'new-key';
   await d.prompt('목록 보여 줘', events([]));
   check('anthropic: 바뀐 키를 다음 턴부터 씀', sent(from).includes('old-key') && sent(mid).includes('new-key'), `${sent(from)} → ${sent(mid)}`);
+}
+
+// 6. Cancelling on the first permission ends the turn. Denying it leaves the next tool and request intact.
+for (const apiFormat of ['openai', 'anthropic'] as const) {
+  const baseUrl = `http://127.0.0.1:${port}` + (apiFormat === 'openai' ? '/v1' : '');
+  const p: AgentProfile = { id: 'a', name: 'API', color: '#000', enabled: true, driver: 'api', apiFormat, baseUrl, model: 'batch', apiKeyRef: 'mock' };
+  const room = new Room({
+    projectDir: dir,
+    profiles: [p],
+    settings: { mode: 'lead', autoApproveCommands: false, autoApproveEdits: true },
+    worktreeRoot: path.join(dir, 'worktrees'),
+    createDriver: (profile, cwd) => new ApiDriver(profile, cwd, getSecret, noop),
+    onEvent: noop,
+  });
+  const waitFor = async (ready: () => boolean) => {
+    const end = Date.now() + 10000;
+    while (!ready()) {
+      if (Date.now() > end) throw new Error(apiFormat + ': permission test timed out');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  const turn = async (choice: string | null) => {
+    const start = seen[apiFormat].length;
+    room.postUser('permission test');
+    await waitFor(() => !!room.snapshot().permissions.length);
+    await room.answerPermission(room.snapshot().permissions[0].id, choice);
+    await waitFor(() => !room.isBusy());
+    return seen[apiFormat].length - start;
+  };
+  try {
+    writeFileSync(outFile, 'original');
+    const cancelled = await turn(null);
+    check(`${apiFormat}: 턴 취소 후 남은 쓰기와 다음 호출을 건너뜀`, cancelled === 1 && readFileSync(outFile, 'utf8') === 'original');
+    const denied = await turn('deny');
+    check(`${apiFormat}: 거부는 그 명령에만 적용`, denied === 2 && readFileSync(outFile, 'utf8') === 'second tool');
+    const ids = apiFormat === 'openai'
+      ? seen.openai.at(-2).messages.filter((m: any) => m.role === 'tool').map((m: any) => m.tool_call_id)
+      : seen.anthropic.at(-2)!.body.messages[2].content.map((m: any) => m.tool_use_id);
+    check(`${apiFormat}: 다음 턴에 취소한 도구의 결과까지 짝이 맞음`, ids.join(',') === 'one,two');
+  } finally {
+    await room.dispose();
+  }
 }
 
 server.close();

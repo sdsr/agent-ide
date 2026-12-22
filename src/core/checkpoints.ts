@@ -231,25 +231,32 @@ export class Checkpoints {
       this.disabled = '프로젝트 파일이 너무 많아서 목록을 읽는 데 시간이 너무 걸려요';
       return false;
     }
-    if (r.code !== 0) return true;
+    if (r.code !== 0) throw new Error(`새 파일 목록을 읽지 못했어요: ${r.stderr.trim()}`);
     const entries = r.stdout.split('\0').filter(Boolean);
     // Link folders: the new files under them, and files saved before this check existed (they would keep being updated).
     const cache = new Map<string, boolean>();
     const tracked = existsSync(env.GIT_INDEX_FILE) ? await this.run(['ls-files', '--cached', '-z'], { env, timeoutMs: 120000 }) : undefined;
-    const trackedFiles = tracked?.code === 0 ? tracked.stdout.split('\0').filter(Boolean) : [];
+    if (tracked && tracked.code !== 0) throw new Error(`저장된 파일 목록을 읽지 못했어요: ${tracked.stderr.trim()}`);
+    const trackedFiles = tracked ? tracked.stdout.split('\0').filter(Boolean) : [];
     const links = new Set<string>();
     for (const f of [...entries, ...trackedFiles]) {
       const l = this.linkOn(f, cache);
       if (l) links.add(l);
     }
-    if (links.size) {
-      this.addExcludes([...links].map((l) => l + '/'));
-      const drop = trackedFiles.filter((f) => this.linkOn(f, cache));
-      if (drop.length) await this.run(['update-index', '--force-remove', '-z', '--stdin'], { env, input: drop.join('\0') + '\0' });
+    this.addExcludes([...links].map((l) => l + '/'));
+    // The private index survives between turns. Git keeps updating a tracked file even after .gitignore changes.
+    const drop = new Set(trackedFiles.filter((f) => this.linkOn(f, cache)));
+    if (trackedFiles.length) {
+      const ignored = await this.run(['ls-files', '--cached', '--ignored', '--exclude-standard', '-z'], { env, timeoutMs: 120000 });
+      if (ignored.code !== 0) throw new Error(`무시할 파일 목록을 읽지 못했어요: ${ignored.stderr.trim()}`);
+      for (const f of ignored.stdout.split('\0')) if (f) drop.add(f);
     }
     // A rename that only changes case (readme.md -> README.md): drop the old spelling so `add` records the new one.
-    const recased = await this.renamedCase(trackedFiles.filter((f) => !this.linkOn(f, cache)));
-    if (recased.length) await this.run(['update-index', '--force-remove', '-z', '--stdin'], { env, input: recased.join('\0') + '\0' });
+    for (const f of await this.renamedCase(trackedFiles.filter((f) => !drop.has(f)))) drop.add(f);
+    if (drop.size) {
+      const removed = await this.run(['update-index', '--force-remove', '-z', '--stdin'], { env, input: [...drop].join('\0') + '\0' });
+      if (removed.code !== 0) throw new Error(`스냅숏에서 파일을 제외하지 못했어요: ${removed.stderr.trim()}`);
+    }
     const outside = (f: string) => !!this.linkOn(f, cache);
     // Nested repositories show up as "dir/": git can't snapshot them as files, and they have their own history.
     const nested = entries.filter((f) => f.endsWith('/') && !outside(f));
@@ -402,13 +409,21 @@ export class Checkpoints {
     });
   }
 
+  private async ignoredPaths(paths: string[], workTree: string): Promise<Set<string>> {
+    if (!paths.length) return new Set();
+    // --no-index: old snapshots can list ignored files as tracked.
+    const ci = await this.run(['check-ignore', '--no-index', '-z', '--stdin'], { input: paths.join('\0') + '\0', workTree, cwd: workTree });
+    if (ci.code === 1) return new Set();
+    if (ci.code !== 0) throw new Error(`.gitignore를 확인하지 못했어요: ${ci.stderr.trim()}`);
+    return new Set(ci.stdout.split('\0').filter(Boolean));
+  }
+
   /**
    * Which of these paths the checkpoint's own .gitignore files ignore (with the store's excludes and the user's global
    * ones), judged without touching the project: the checkpoint's .gitignore files are put in a scratch folder.
    */
   private async ignoredIn(target: string, paths: string[]): Promise<Set<string>> {
-    const out = new Set<string>();
-    if (!paths.length) return out;
+    if (!paths.length) return new Set();
     const tmp = path.join(this.store, 'ignore-tree');
     const env = { GIT_INDEX_FILE: path.join(this.store, 'ignore-index') };
     rmSync(tmp, { recursive: true, force: true });
@@ -423,13 +438,7 @@ export class Checkpoints {
         const co = await this.run(['checkout-index', '-f', '-z', '--stdin'], { env, input: rules.join('\0') + '\0', workTree: tmp, cwd: tmp });
         if (co.code !== 0) throw new Error(co.stderr.trim());
       }
-      // --no-index: our snapshots list these files, which would otherwise count as tracked (never ignored).
-      const ci = await this.run(['check-ignore', '--no-index', '-z', '--stdin'], { input: paths.join('\0') + '\0', workTree: tmp, cwd: tmp });
-      // Exit 1 means none is ignored.
-      if (ci.code === 0) {
-        for (const p of ci.stdout.split('\0')) if (p) out.add(p);
-      } else if (ci.code !== 1) throw new Error(ci.stderr.trim());
-      return out;
+      return await this.ignoredPaths(paths, tmp);
     } catch (e: any) {
       throw new Error(`되돌릴 상태의 .gitignore를 확인하지 못했어요: ${e?.message ?? e}`);
     } finally {
@@ -459,10 +468,13 @@ export class Checkpoints {
       else if (this.linkOn(c.path, cache)) kept.push({ path: c.path, why: 'link' });
       else rest.push(c);
     }
-    const ignored = await this.ignoredIn(target, rest.filter((c) => c.status === 'D').map((c) => c.path));
+    // Neither overwrite a local file ignored today with an older copy, nor change a file ignored in the target.
+    const paths = rest.map((c) => c.path);
+    const ignored = await this.ignoredIn(target, paths);
+    for (const p of await this.ignoredPaths(paths, this.workTree)) ignored.add(p);
     const changes: FileChange[] = [];
     for (const c of rest) {
-      if (c.status === 'D' && ignored.has(c.path)) kept.push({ path: c.path, why: 'ignored' });
+      if (ignored.has(c.path)) kept.push({ path: c.path, why: 'ignored' });
       else changes.push(c);
     }
     return { changes, kept };

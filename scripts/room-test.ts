@@ -11,7 +11,7 @@ import { mcpServerOf } from '../src/core/acp-driver';
 import { runTool } from '../src/core/api-tools';
 import { leaves, within } from '../src/core/paths';
 import { AGY_COMMAND, ALL_PRESETS, DEFAULT_PROFILES, EXTRA_PRESETS, upgradeSavedProfiles } from '../src/core/presets';
-import { prForBranch, prStatus } from '../src/server/gitops';
+import { commitContext, commitFiles, gitStatus, prForBranch, prStatus } from '../src/server/gitops';
 import { acpMcpServers, BROWSER_MANIFEST } from '../src/server/plugins';
 import { summarizePr } from '../src/core/prstatus';
 import { parseRegistry, profileFromEntry } from '../src/core/acp-registry';
@@ -303,6 +303,39 @@ const readdirSafe = (d: string) => {
   check(!existsSync(path.join(dir, 'new.ts')), 'restore still deletes a file the turn created');
   check(read(path.join(dir, 'main.ts')) === 'v1\n' && read(path.join(dir, '.gitignore')) === '.env\nsecrets/\n', 'restore puts edited files and .gitignore back');
   check(!r.errors.length, 'restore reports no errors', r.errors.join('; '));
+
+  // The private index used to keep tracking .env even after bringing its ignore rule back.
+  const ignored = (await cp.snapshot('ignored'))!;
+  writeFileSync(path.join(dir, '.env'), 'KEY=2\n');
+  const edited = (await cp.snapshot('ignored edit'))!;
+  check(!!ignored && ignored === edited, 'an edit to a newly ignored file no longer changes a checkpoint');
+  const older = await cp.preview(after);
+  check(older.kept.some((k) => k.why === 'ignored' && k.path === '.env') && !older.changes.some((c) => c.path === '.env'), 'preview preserves a currently ignored file even when the target saved it');
+  await cp.restore(after);
+  check(read(path.join(dir, '.env')) === 'KEY=2\n', 'restoring an old checkpoint never overwrites the currently ignored copy');
+}
+
+// 4b. The list, draft, add and commit must all interpret a selection from a subfolder using root-relative paths.
+{
+  const repo = path.join(base, 'subdir');
+  const sub = path.join(repo, 'src');
+  mkdirSync(path.join(sub, 'src'), { recursive: true });
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@t');
+  for (const f of ['src/a.txt', 'src/src/a.txt']) writeFileSync(path.join(repo, f), 'before\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'initial');
+  writeFileSync(path.join(sub, 'a.txt'), 'chosen\n');
+  writeFileSync(path.join(sub, 'src', 'a.txt'), 'other\n');
+  writeFileSync(path.join(sub, 'new.txt'), 'new\n');
+  const files = (await gitStatus(sub)).files.map((f) => f.path);
+  const selected = ['src/a.txt', 'src/new.txt'];
+  const draft = await commitContext(sub, selected);
+  check(selected.every((p) => files.includes(p)) && draft.includes('+chosen') && !draft.includes('+other'), 'a commit draft from a subfolder reads only the selected paths');
+  await commitFiles(sub, 'from subfolder', selected);
+  const committed = git(repo, 'diff', '--name-only', 'HEAD~', 'HEAD').trim().split(/\r?\n/);
+  check(committed.join() === selected.join() && git(repo, 'diff', '--name-only').trim() === 'src/src/a.txt', 'subfolder commits add the new path and commit the selected tracked file, not its namesake', committed.join());
 }
 
 // 5. A junction to a folder outside the project: its files are not saved, and a restore never writes through it.
@@ -883,7 +916,15 @@ if (process.platform === 'win32') {
     "a file never committed in the task's folder stops the merge; setup's own files don't",
     refused?.message?.slice(0, 160),
   );
-  await t.room.mergeTask(task.id, { dropUncommitted: true });
+  writeFileSync(path.join(task.worktree, 'pass.flag'), 'later edit\n');
+  const changed: any = await t.room.mergeTask(task.id, { dropUncommitted: true }).then(() => null, (e) => e);
+  check(changed?.code === 'UNCOMMITTED', 'editing an already confirmed path requires a fresh discard confirmation');
+  const retry = await t.room.mergeTask(task.id, { dropUncommitted: true }).then(() => 'merged', (e) => String(e.message));
+  check(/확인 실패/.test(retry) && task.status === 'done' && existsSync(path.join(task.worktree, 'pass.flag')), 'an edit about to be dropped cannot make the check pass and remains after a failed check', retry);
+  check(!readdirSync(path.dirname(task.worktree)).some((name) => name.startsWith('check-')), 'the temporary check worktree has been removed');
+  git(task.worktree, 'add', 'pass.flag');
+  git(task.worktree, 'commit', '-qm', 'include flag');
+  await t.room.mergeTask(task.id);
   await until(() => !task.stage, 'after-merge command ends', 30000);
   check(task.status === 'merged' && existsSync(path.join(t.dir, 'feature.ts')), 'a passing check lets the merge through');
   check(existsSync(path.join(t.dir, 'post.txt')) && readFileSync(path.join(t.dir, 'post.txt'), 'utf8') === task.id, 'the after-merge command runs in the project with the task in its environment');
@@ -893,6 +934,17 @@ if (process.platform === 'win32') {
   await until(() => bad.status !== 'running' && bad.status !== 'queued', 'failing setup ends', 60000);
   check(bad.status === 'failed' && /종료 코드 2/.test(bad.error ?? '') && !existsSync(path.join(bad.worktree, 'after.txt')) && !t.all.some((d) => d.cwd === bad.worktree && d.prompts.length), 'a failing setup line stops the rest, fails the task and never prompts the agent', bad.error?.slice(0, 120));
   await t.room.discardTask(bad.id);
+
+  t.room.updateSettings({ hooks: { copy: ['local.json'], setup: 'Set-Content ready.txt yes\nStart-Sleep -Seconds 30', check: '', postMerge: '', dev: '' } });
+  const stopped = (await t.room.createTask('b', '준비 중단', 'user'))!;
+  await until(() => existsSync(path.join(stopped.worktree, 'ready.txt')), 'setup running after the copy', 30000);
+  await t.room.cancelTask(stopped.id);
+  await until(() => !t.room.isBusy(), 'setup cancellation finished', 30000);
+  await t.room.followUpTask(stopped.id, '기능 추가');
+  await until(() => !t.room.isBusy(), 'follow-up after cancelled setup', 30000);
+  const tree = git(t.dir, 'ls-tree', '-r', '--name-only', stopped.branch);
+  check(stopped.status === 'done' && tree.includes('feature.ts') && !tree.includes('local.json') && !tree.includes('ready.txt'), 'a follow-up after cancelled setup commits neither copied nor setup-created files', tree);
+  await t.room.discardTask(stopped.id);
 
   t.room.updateSettings({ hooks: { copy: [], setup: '', check: node('setTimeout(()=>{},30000)'), postMerge: '', dev: '' } });
   const slow = (await t.room.createTask('b', '느린 확인', 'user'))!;
@@ -905,6 +957,32 @@ if (process.platform === 'win32') {
   const how = await merging;
   check(slow.status === 'discarded' && !existsSync(slow.worktree) && Date.now() - t0 < 10000 && /멈춰서/.test(how), 'a discard stops a running check and the merge does not happen', `${how} ${Date.now() - t0}ms`);
   check(!t.room.isBusy(), 'nothing runs afterwards');
+  await t.room.dispose();
+}
+
+// 22b. Edits or a new commit while the check is running stop the merge. A late edit after the merge keeps the folder.
+{
+  const t = await makeRoom('merge-changes', { mode: 'parallel', leaderId: 'a' }, {
+    b: (_p, _r, _n, { cwd }) => {
+      writeFileSync(path.join(cwd, 'feature.txt'), 'committed\n');
+      return '완료';
+    },
+  }, { git: true, release: async (dir) => writeFileSync(path.join(dir, 'late.txt'), 'edited during cleanup\n') });
+  t.room.updateSettings({ hooks: { copy: [], setup: '', check: 'Start-Sleep -Seconds 1', postMerge: '', dev: '' } });
+  const task = (await t.room.createTask('b', '병합 검사', 'user'))!;
+  await until(() => task.status === 'done', 'merge check fixture', 30000);
+  const file = path.join(task.worktree, 'feature.txt');
+  for (const commit of [false, true]) {
+    const result = t.room.mergeTask(task.id).then(() => 'merged', (e) => String(e.message));
+    await until(() => task.stage === 'check', 'merge check starts');
+    writeFileSync(file, 'edited during check\n');
+    if (commit) git(task.worktree, 'commit', '-qam', 'new commit during check');
+    const message = await result;
+    check(message !== 'merged' && task.status === 'done' && read(file) === 'edited during check\n' && !existsSync(path.join(t.dir, 'feature.txt')), `a ${commit ? 'new commit' : 'file edit'} during a check stops the merge and preserves the worktree`, message);
+    if (!commit) git(task.worktree, 'restore', 'feature.txt');
+  }
+  await t.room.mergeTask(task.id);
+  check(task.status === 'merged' && existsSync(path.join(task.worktree, 'late.txt')) && t.systemMsgs().some((m) => m.includes(task.worktree)), 'an edit during terminal shutdown preserves the folder and reports its path');
   await t.room.dispose();
 }
 

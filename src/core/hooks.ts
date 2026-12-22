@@ -53,7 +53,9 @@ export function hookScript(command: string): string {
   ];
   for (const line of command.split(/\r?\n/).map((l) => l.trim())) {
     if (!line || line.startsWith('#')) continue;
-    out.push(`Write-Host ('> ' + ${psQuote(line)})`, '$global:LASTEXITCODE = 0', line);
+    // A Windows process-tree kill can miss a new child spawned while taskkill enumerates the tree.
+    // The parent removes this script on cancellation, including when PowerShell has already loaded it.
+    out.push(`Write-Host ('> ' + ${psQuote(line)})`, 'if (-not [IO.File]::Exists($PSCommandPath)) { exit 1 }', '$global:LASTEXITCODE = 0', line);
     out.push('if (-not $? -or $LASTEXITCODE -ne 0) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }');
   }
   out.push('exit 0');
@@ -73,8 +75,9 @@ export function runHook(
   opts: { env?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal; onLine?: (line: string) => void } = {},
 ): Promise<HookResult> {
   const started = Date.now();
+  if (opts.signal?.aborted) return Promise.resolve({ ok: false, code: null, output: '', timedOut: false, stopped: true, ms: 0 });
   // A script file, not -EncodedCommand: that one wraps errors and Write-Host in CLIXML. The BOM makes Windows PowerShell read it as UTF-8.
-  const file = path.join(os.tmpdir(), `agentide-hook-${randomUUID().slice(0, 8)}.ps1`);
+  const file = path.join(os.tmpdir(), `agentide-hook-${randomUUID()}.ps1`);
   try {
     writeFileSync(file, '\ufeff' + hookScript(command), 'utf8');
   } catch (e: any) {
@@ -92,16 +95,19 @@ export function runHook(
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...cleanEnv(), ...(opts.env ?? {}) },
     });
-    const finish = (code: number | null, extra = '') => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
+    const removeScript = () => {
       // force only forgives a missing file: one held for a moment (an antivirus scan) must not end the server.
       try {
         rmSync(file, { force: true });
       } catch {
         /* left in the temp folder */
       }
+    };
+    const finish = (code: number | null, extra = '') => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      removeScript();
       opts.signal?.removeEventListener('abort', onAbort);
       if (line) opts.onLine?.(line);
       output = (output + extra).slice(-TAIL);
@@ -117,16 +123,16 @@ export function runHook(
     };
     child.stdout.on('data', take(new StringDecoder('utf8')));
     child.stderr.on('data', take(new StringDecoder('utf8')));
-    const onAbort = () => {
-      stopped = true;
-      void killTree(child.pid);
+    const stop = (timeout: boolean) => {
+      if (stopped || timedOut || done) return;
+      stopped = !timeout;
+      timedOut = timeout;
+      removeScript();
+      if (child.exitCode === null && child.signalCode === null) void killTree(child.pid);
     };
-    if (opts.signal?.aborted) onAbort();
-    else opts.signal?.addEventListener('abort', onAbort);
-    const timer = setTimeout(() => {
-      timedOut = true;
-      void killTree(child.pid);
-    }, opts.timeoutMs ?? 30 * 60_000);
+    const onAbort = () => stop(false);
+    opts.signal?.addEventListener('abort', onAbort);
+    const timer = setTimeout(() => stop(true), opts.timeoutMs ?? 30 * 60_000);
     child.on('error', (e) => finish(-1, `\n실행하지 못했어요: ${e.message}`));
     child.on('close', (code) => finish(code));
   });

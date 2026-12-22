@@ -2,6 +2,7 @@
 // posts a chat message, so no agent starts. Usage: npm run test:server   (builds first)
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -135,6 +136,29 @@ try {
   check(u.ok && u.result.legacy === false && u.result.text === '한글\n', 'a UTF-8 file reads normally', JSON.stringify(u.result));
   const uw = await api('fs.write', { rel: 'utf8.txt', text: '한글 수정\n', eol: 'lf', baseMtime: u.result.mtimeMs });
   check(uw.ok && readFileSync(path.join(proj, 'utf8.txt'), 'utf8') === '한글 수정\n', 'a UTF-8 file saves', uw.error ?? '');
+
+  // A stale form value must not become the credential for a keyless endpoint.
+  {
+    const auth: (string | undefined)[] = [];
+    const models = http.createServer((request, response) => {
+      auth.push(request.headers.authorization);
+      response.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
+    });
+    models.listen(0, '127.0.0.1');
+    try {
+      await once(models, 'listening');
+      const addr = models.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected a local model endpoint');
+      const profile = { id: 'fixture', driver: 'api', apiFormat: 'openai', baseUrl: `http://127.0.0.1:${addr.port}/v1` };
+      const probe = (apiKeyRef: string) => api('agents.check', { profile: { ...profile, apiKeyRef }, apiKey: 'dummy-value' });
+      const local = await probe('');
+      const keyed = await probe('fixture-key');
+      check(local.ok && auth.length === 2 && auth[0] === undefined, 'keyless model check ignores a stale temporary API key');
+      check(keyed.ok && auth[1] === 'Bearer dummy-value', 'a keyed model check still uses the entered value');
+    } finally {
+      models.close();
+    }
+  }
 
   // 5. A name that merely starts with ".." is inside the project; "../" is not.
   const dots = await api('fs.create', { rel: '..notes.txt', dir: false });

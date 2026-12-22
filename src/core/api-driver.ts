@@ -71,7 +71,9 @@ export class ApiDriver implements AgentDriver {
             { optionId: 'deny', name: '거부', kind: 'reject_once' },
           ],
         });
-        return choice === 'allow';
+        // A rejection applies to this tool only. Cancelling the turn also stops the rest of the batch.
+        if (choice === null) this.abort?.abort();
+        return choice === 'allow' && !signal.aborted;
       },
     };
   }
@@ -136,6 +138,11 @@ export class ApiDriver implements AgentDriver {
       if (typeof m.content === 'string' && m.content) ev.onText(m.content + (calls.length ? '\n' : ''));
       if (!calls.length) return { stopReason: choice?.finish_reason ?? 'stop' };
       for (const tc of calls) {
+        // A later prompt must still have a result for every tool call in the assistant message.
+        if (signal.aborted) {
+          this.openaiHistory.push({ role: 'tool', tool_call_id: tc.id, content: '취소됨' });
+          continue;
+        }
         let args: any = {};
         let result;
         try {
@@ -231,6 +238,10 @@ export class ApiDriver implements AgentDriver {
       if (resp.stop_reason !== 'tool_use' || !toolUses.length) return { stopReason: resp.stop_reason ?? 'end_turn' };
       const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
       for (const tu of toolUses) {
+        if (signal.aborted) {
+          results.push({ type: 'tool_result', tool_use_id: tu.id, content: '취소됨', is_error: true });
+          continue;
+        }
         const def = TOOL_DEFS.find((d) => d.name === tu.name);
         const toolEv = { id: tu.id, title: describeCall(tu.name, tu.input), kind: def?.kind, status: 'in_progress', hasDetail: true };
         const input = formatRawInput(tu.input, MAX_INPUT);

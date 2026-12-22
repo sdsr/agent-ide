@@ -72,14 +72,22 @@ export async function gitStatus(dir: string): Promise<GitStatus> {
   return out;
 }
 
+/** Porcelain status lists the whole repository with root-relative paths even when a subfolder was opened. */
+async function statusRoot(dir: string): Promise<string> {
+  const r = await git(dir, ['rev-parse', '--show-toplevel']);
+  if (r.code !== 0 || !r.stdout.trim()) throw new Error(`git 저장소의 루트를 찾지 못했어요: ${r.stderr.trim()}`);
+  return path.resolve(r.stdout.replace(/\r?\n$/, ''));
+}
+
 /**
  * Commits exactly the chosen files (their work-tree state), whatever else is staged. Hooks run as usual.
  * Untracked ones are added first; the list goes through a file, so long selections don't hit the command line limit.
  */
-export async function commitFiles(dir: string, message: string, paths: string[]): Promise<{ commit: string; output: string }> {
+export async function commitFiles(projectDir: string, message: string, paths: string[]): Promise<{ commit: string; output: string }> {
   const msg = message.trim();
   if (!msg) throw new Error('커밋 메시지를 써 주세요');
   if (!paths.length) throw new Error('커밋할 파일을 골라 주세요');
+  const dir = await statusRoot(projectDir);
   const op = await operationInProgress(dir);
   if (op) throw new Error(`진행 중인 git 작업(${op})이 있어요. 그걸 끝내거나 취소한 뒤에 커밋해 주세요.`);
   const st = await gitStatus(dir);
@@ -241,7 +249,8 @@ export async function prForBranch(dir: string, opts: { branch: string; base?: st
 }
 
 /** What an agent needs to write a commit message: recent subjects (for the style), the chosen files and their diff. */
-export async function commitContext(dir: string, paths: string[], maxDiff = 30000): Promise<string> {
+export async function commitContext(projectDir: string, paths: string[], maxDiff = 30000): Promise<string> {
+  const dir = await statusRoot(projectDir);
   const log = await git(dir, ['log', '-8', '--format=%s']);
   const st = await gitStatus(dir);
   const chosen = st.files.filter((f) => paths.includes(f.path));

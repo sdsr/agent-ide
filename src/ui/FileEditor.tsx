@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { call } from './api';
 import { createEditor, type EditorHandle } from './codemirror';
 import { EmptyState } from './Mascot';
@@ -32,6 +32,9 @@ export function FileEditor({ rel }: { rel: string | null }) {
   const savedText = useRef('');
   const dataRef = useRef<FileData | null>(null);
   dataRef.current = data;
+  // Opening another file (even A → B → A) or starting a newer operation invalidates late replies.
+  const request = useRef(0);
+  const writing = useRef(false);
 
   const setDirty = (v: boolean) => {
     editorGuard.dirty = v;
@@ -41,8 +44,10 @@ export function FileEditor({ rel }: { rel: string | null }) {
   const editable = !!data && !data.binary && !data.truncated && !data.legacy;
 
   const load = async (path: string) => {
+    const id = ++request.current;
     try {
       const r = await call<FileData>('fs.read', { rel: path });
+      if (id !== request.current) return;
       savedText.current = r.text;
       setData(r);
       setLoadErr(null);
@@ -50,34 +55,46 @@ export function FileEditor({ rel }: { rel: string | null }) {
       setChangedOnDisk(false);
       setLoadId((n) => n + 1);
     } catch (e: any) {
+      if (id !== request.current) return;
       setData(null);
       setLoadErr(e?.message ?? String(e));
     }
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    dataRef.current = null;
     setData(null);
     setLoadErr(null);
+    setChangedOnDisk(false);
+    writing.current = false;
+    setSaving(false);
     setDirty(false);
     if (rel) void load(rel);
     return () => {
+      ++request.current;
       editorGuard.dirty = false;
     };
   }, [rel]);
 
   const save = async (force = false) => {
     const d = dataRef.current;
-    if (!rel || !d || !ed.current) return;
-    const text = ed.current.getText();
+    const editor = ed.current;
+    if (!rel || !d || !editor || (writing.current && !force)) return;
+    const id = ++request.current;
+    const text = editor.getText();
+    writing.current = true;
     setSaving(true);
     try {
       const r = await call<{ mtimeMs: number; size: number }>('fs.write', { rel, text, baseMtime: force ? undefined : d.mtimeMs, eol: d.eol, bom: d.bom });
+      if (id !== request.current) return;
       savedText.current = text;
       setData({ ...d, mtimeMs: r.mtimeMs, size: r.size, text });
-      setDirty(false);
+      const moreEdits = editor.getText() !== text;
+      setDirty(moreEdits);
       setChangedOnDisk(false);
-      toast('저장했어요', 'info');
+      toast(moreEdits ? '저장했어요. 그 뒤에 입력한 내용은 아직 저장되지 않았어요.' : '저장했어요', 'info');
     } catch (e: any) {
+      if (id !== request.current) return;
       if (e?.code === 'CONFLICT') {
         const ow = await confirm({
           title: '디스크의 파일이 바뀌었어요',
@@ -85,13 +102,14 @@ export function FileEditor({ rel }: { rel: string | null }) {
           ok: '덮어쓰기',
           danger: true,
         });
-        if (ow) {
-          setSaving(false);
-          return save(true);
-        }
+        if (ow && id === request.current) return save(true);
       } else toast(e?.message ?? String(e));
+    } finally {
+      if (id === request.current) {
+        writing.current = false;
+        setSaving(false);
+      }
     }
-    setSaving(false);
   };
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -117,9 +135,11 @@ export function FileEditor({ rel }: { rel: string | null }) {
   const fsVersion = useFsVersion(); // files put back from a checkpoint, renamed, created
   useEffect(() => {
     const d = dataRef.current;
-    if (!rel || !d) return;
+    if (!rel || !d || writing.current) return;
+    const id = ++request.current;
     call<FileData>('fs.read', { rel })
       .then((r) => {
+        if (id !== request.current) return;
         if (Math.abs(r.mtimeMs - d.mtimeMs) <= 1) return;
         if (editorGuard.dirty) {
           setChangedOnDisk(true);
