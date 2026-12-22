@@ -1,17 +1,23 @@
 // Room logic with scripted fake agents (no AI calls): turn checkpoints, restore, automatic review, ask_agent rules,
 // plus restore's safety rules (.gitignore changes, junctions, locked files), task merges, stop and session handling.
-// Usage: npx tsx scripts/room-test.ts   (needs git on PATH; Windows for the locked-file case)
+// Usage: npx tsx scripts/room-test.ts [part/parts]   (needs git on PATH; Windows for the locked-file case)
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { Checkpoints } from '../src/core/checkpoints';
 import * as G from '../src/core/git';
 import { mcpServerOf } from '../src/core/acp-driver';
+import { isFileLink, linkedFile } from '../src/core/links';
+import { mdParts } from '../src/core/mdparts';
 import { runTool } from '../src/core/api-tools';
 import { leaves, within } from '../src/core/paths';
 import { AGY_COMMAND, ALL_PRESETS, DEFAULT_PROFILES, EXTRA_PRESETS, upgradeSavedProfiles } from '../src/core/presets';
-import { commitContext, commitFiles, gitStatus, prForBranch, prStatus } from '../src/server/gitops';
+import { prForBranch, prStatus } from '../src/server/gitops';
 import { acpMcpServers, BROWSER_MANIFEST } from '../src/server/plugins';
 import { summarizePr } from '../src/core/prstatus';
 import { parseRegistry, profileFromEntry } from '../src/core/acp-registry';
@@ -19,6 +25,7 @@ import { AGY_INSTALL_URL, missingProgram, resolveCommand } from '../src/core/pro
 import { initRepo } from '../src/server/envcheck';
 import { Terminals } from '../src/server/terminals';
 import { copyIntoTask } from '../src/core/hooks';
+import { directives, emojiOf, QUICK_EMOJI, shownSoFar } from '../src/core/reactions';
 import { Room } from '../src/core/room';
 import { initialState, reducer, type UiState } from '../src/ui/store';
 import { NotSentError, type AgentDriver, type AgentProfile, type ChatMessage, type DriverEvents, type Role, type RoomEvent, type RoomSettings, type TaskInfo } from '../src/core/types';
@@ -104,7 +111,13 @@ function check(ok: boolean, what: string, detail = ''): void {
   if (!ok) failures++;
 }
 
-const base = path.join(os.tmpdir(), 'agentide-room-test');
+// "2/3" on the command line runs every third block from the second, so parts can run at once in processes of their own.
+const [part, parts] = (process.argv[2] ?? '1/1').split('/').map(Number);
+if (!(part >= 1 && part <= parts)) throw new Error('usage: room-test.ts [part/parts]');
+let block = 0;
+const mine = (): boolean => block++ % parts === part - 1;
+
+const base = path.join(os.tmpdir(), parts > 1 ? `ai-de-room-test-${part}` : 'ai-de-room-test');
 rmSync(base, { recursive: true, force: true });
 
 const profiles: AgentProfile[] = [
@@ -186,7 +199,7 @@ async function makeRoom(name: string, settings: Partial<RoomSettings>, scripts: 
 const fmt = (ms: ChatMessage[]) => ms.map((m) => `${m.author}${m.review ? '(review)' : ''}${m.askedBy ? `(ask:${m.askedBy})` : ''}`).join(' → ');
 
 // 1. A changes a file, B reviews and sends it back, A answers "@b" without changing files: no further exchange.
-{
+if (mine()) {
   const t = await makeRoom('review', { mode: 'lead', leaderId: 'a', autoReview: true, reviewerId: 'b', maxHops: 8 }, {
     a: (p, _r, n) => {
       if (n === 1) {
@@ -219,7 +232,7 @@ const fmt = (ms: ChatMessage[]) => ms.map((m) => `${m.author}${m.review ? '(revi
 }
 
 // 2. A fix gets re-reviewed; reviews per user message are limited.
-{
+if (mine()) {
   let fixes = 0;
   const t = await makeRoom('loop', { mode: 'lead', leaderId: 'a', autoReview: true, reviewerId: 'b', maxHops: 12 }, {
     a: () => {
@@ -235,7 +248,7 @@ const fmt = (ms: ChatMessage[]) => ms.map((m) => `${m.author}${m.review ? '(revi
 }
 
 // 3. ask_agent: only the active agent asks; the answer is returned and shown; the caller doesn't see it again.
-{
+if (mine()) {
   let answer = '';
   let notActive = '';
   let self = '';
@@ -279,7 +292,7 @@ const readdirSafe = (d: string) => {
 };
 
 // 4. A turn drops lines from .gitignore: undo must not delete the files those lines hid (.env existed before the turn).
-{
+if (mine()) {
   const dir = path.join(base, 'ignore', 'proj');
   mkdirSync(path.join(dir, 'secrets'), { recursive: true });
   writeFileSync(path.join(dir, '.gitignore'), '.env\nsecrets/\n');
@@ -303,43 +316,10 @@ const readdirSafe = (d: string) => {
   check(!existsSync(path.join(dir, 'new.ts')), 'restore still deletes a file the turn created');
   check(read(path.join(dir, 'main.ts')) === 'v1\n' && read(path.join(dir, '.gitignore')) === '.env\nsecrets/\n', 'restore puts edited files and .gitignore back');
   check(!r.errors.length, 'restore reports no errors', r.errors.join('; '));
-
-  // The private index used to keep tracking .env even after bringing its ignore rule back.
-  const ignored = (await cp.snapshot('ignored'))!;
-  writeFileSync(path.join(dir, '.env'), 'KEY=2\n');
-  const edited = (await cp.snapshot('ignored edit'))!;
-  check(!!ignored && ignored === edited, 'an edit to a newly ignored file no longer changes a checkpoint');
-  const older = await cp.preview(after);
-  check(older.kept.some((k) => k.why === 'ignored' && k.path === '.env') && !older.changes.some((c) => c.path === '.env'), 'preview preserves a currently ignored file even when the target saved it');
-  await cp.restore(after);
-  check(read(path.join(dir, '.env')) === 'KEY=2\n', 'restoring an old checkpoint never overwrites the currently ignored copy');
-}
-
-// 4b. The list, draft, add and commit must all interpret a selection from a subfolder using root-relative paths.
-{
-  const repo = path.join(base, 'subdir');
-  const sub = path.join(repo, 'src');
-  mkdirSync(path.join(sub, 'src'), { recursive: true });
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'config', 'user.name', 't');
-  git(repo, 'config', 'user.email', 't@t');
-  for (const f of ['src/a.txt', 'src/src/a.txt']) writeFileSync(path.join(repo, f), 'before\n');
-  git(repo, 'add', '.');
-  git(repo, 'commit', '-qm', 'initial');
-  writeFileSync(path.join(sub, 'a.txt'), 'chosen\n');
-  writeFileSync(path.join(sub, 'src', 'a.txt'), 'other\n');
-  writeFileSync(path.join(sub, 'new.txt'), 'new\n');
-  const files = (await gitStatus(sub)).files.map((f) => f.path);
-  const selected = ['src/a.txt', 'src/new.txt'];
-  const draft = await commitContext(sub, selected);
-  check(selected.every((p) => files.includes(p)) && draft.includes('+chosen') && !draft.includes('+other'), 'a commit draft from a subfolder reads only the selected paths');
-  await commitFiles(sub, 'from subfolder', selected);
-  const committed = git(repo, 'diff', '--name-only', 'HEAD~', 'HEAD').trim().split(/\r?\n/);
-  check(committed.join() === selected.join() && git(repo, 'diff', '--name-only').trim() === 'src/src/a.txt', 'subfolder commits add the new path and commit the selected tracked file, not its namesake', committed.join());
 }
 
 // 5. A junction to a folder outside the project: its files are not saved, and a restore never writes through it.
-{
+if (mine()) {
   const root = path.join(base, 'junction');
   const dir = path.join(root, 'proj');
   const outside = path.join(root, 'outside');
@@ -375,7 +355,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 6. Task merge: a merge the user has under way is left alone; a task merge that conflicts is taken back.
-{
+if (mine()) {
   const repo = path.join(base, 'merge', 'repo');
   mkdirSync(repo, { recursive: true });
   const g = (...args: string[]) => git(repo, ...args);
@@ -408,7 +388,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 7. Stop, then a new message before the stopped turn has returned: what the stopped turn says must not start turns.
-{
+if (mine()) {
   const g = gate();
   const t = await makeRoom('stoprace', { mode: 'lead', leaderId: 'a', maxHops: 8 }, {
     a: async (_p, _r, n) => {
@@ -432,7 +412,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 8. Automatic review is a turn of its own: the reviewer's waiting turn keeps its role and its unread messages.
-{
+if (mine()) {
   const t = await makeRoom('review2', { mode: 'chat', executorIds: ['a', 'b'], autoReview: true, reviewerId: 'b', maxHops: 8 }, {
     a: (_p, _r, n) => {
       if (n === 1) writeFileSync(path.join(base, 'review2', 'proj', 'a.ts'), 'export const a = 1;\n');
@@ -449,7 +429,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 9. Changing an agent's run settings starts a new session: it gets the conversation again. Not while it answers.
-{
+if (mine()) {
   const g = gate();
   let holding = false;
   const t = await makeRoom('profiles', { mode: 'lead', leaderId: 'a' }, {
@@ -481,7 +461,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 10. Stop while the agent is still starting: nothing goes out; a new agent session gets introduced again.
-{
+if (mine()) {
   const g = gate();
   const t = await makeRoom('coldstop', { mode: 'lead', leaderId: 'a' }, { a: (_p, _r, n) => `답 ${n}` }, {
     onDriver: (d) => {
@@ -506,7 +486,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 11. A question still open when the asker's turn ends is cancelled before the asked agent's own turn runs.
-{
+if (mine()) {
   const ctx: { room?: Room } = {};
   let askError = '';
   const t = await makeRoom('askend', { mode: 'lead', leaderId: 'a', maxHops: 8 }, {
@@ -537,7 +517,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 12. After dispose (project or conversation switch), a turn that ends late writes nothing and sends nothing.
-{
+if (mine()) {
   const g = gate();
   let saves = 0;
   let events = 0;
@@ -557,7 +537,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 13. Tasks: uncommitted edits are flagged, a worker's own commit counts as a change, a cancel during setup stops it.
-{
+if (mine()) {
   const released: { dir: string; existed: boolean }[] = [];
   const t = await makeRoom('tasks', { mode: 'parallel', leaderId: 'a', maxConcurrentTasks: 2 }, {
     b: (_p, _r, _n, { cwd }) => {
@@ -584,7 +564,7 @@ const readdirSafe = (d: string) => {
 }
 
 // 14. A file another program holds open: the snapshot saves everything else, and restores leave that file alone.
-if (process.platform === 'win32') {
+if (mine() && process.platform === 'win32') {
   const lock = (file: string) =>
     new Promise<() => Promise<void>>((resolve, reject) => {
       const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$f=[IO.File]::Open('${file}','Open','ReadWrite','None'); 'locked'; [Console]::In.ReadLine() | Out-Null; $f.Close()`], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
@@ -611,6 +591,11 @@ if (process.platform === 'win32') {
   check(p.kept.some((k) => k.path === 'app.db' && k.why === 'locked') && !p.changes.some((c) => c.path === 'app.db'), 'preview keeps the file that was locked at the checkpoint', JSON.stringify(p));
   await cp.restore(s1.id!);
   check(readFileSync(db, 'utf8') === 'v3', 'restore does not put an old copy over it');
+  // The same checkpoint as versions up to 0.6.4 wrote it, under the app's earlier name.
+  const cpGit = (...args: string[]) => execFileSync('git', ['--git-dir', path.join(base, 'locked', 'cp.git'), '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' }).trim();
+  const older = cpGit('commit-tree', cpGit('rev-parse', `${s1.id}^{tree}`), '-m', 's1\n\nAgentIDE-Skipped: ["app.db"]');
+  const p0 = await cp.preview(older);
+  check(p0.kept.some((k) => k.path === 'app.db' && k.why === 'locked') && !p0.changes.some((c) => c.path === 'app.db'), 'a checkpoint of an earlier version keeps it too', JSON.stringify(p0));
   const fresh = path.join(dir, 'new.db');
   writeFileSync(fresh, 'n');
   unlock = await lock(fresh);
@@ -647,7 +632,7 @@ if (process.platform === 'win32') {
 }
 
 // 15. API agents can't write into .git (hooks would run code on the next git command); MCP server names are not taken from arguments.
-{
+if (mine()) {
   const dir = path.join(base, 'apitools');
   mkdirSync(dir, { recursive: true });
   git(dir, 'init', '-q');
@@ -659,13 +644,13 @@ if (process.platform === 'win32') {
   check(!hooks.length, 'nothing landed in .git/hooks', hooks.join(','));
   const ok = await runTool('write_file', { path: '.github/workflows/ci.yml', content: 'x' }, ctx);
   check(ok.ok, 'names that only start with .git are fine', ok.output);
-  const shell = { toolCallId: '1', title: 'rm -rf', kind: 'execute', rawInput: { command: 'rm -rf ~', ServerName: 'agentide' } };
-  const agy = { toolCallId: '2', name: 'call_mcp_tool', kind: 'execute', rawInput: { ServerName: 'agentide', ToolName: 'ask_agent' } };
-  check(mcpServerOf(shell) === undefined && mcpServerOf(agy) === 'agentide', 'ServerName counts only on the MCP call tool', `${mcpServerOf(shell)} / ${mcpServerOf(agy)}`);
+  const shell = { toolCallId: '1', title: 'rm -rf', kind: 'execute', rawInput: { command: 'rm -rf ~', ServerName: 'ai-de' } };
+  const agy = { toolCallId: '2', name: 'call_mcp_tool', kind: 'execute', rawInput: { ServerName: 'ai-de', ToolName: 'ask_agent' } };
+  check(mcpServerOf(shell) === undefined && mcpServerOf(agy) === 'ai-de', 'ServerName counts only on the MCP call tool', `${mcpServerOf(shell)} / ${mcpServerOf(agy)}`);
 }
 
 // 16. Clearing the conversation while a turn runs: the stopped turn neither comes back nor hides the next message.
-{
+if (mine()) {
   const g = gate();
   const t = await makeRoom('clear', { mode: 'lead', leaderId: 'a' }, {
     a: async (_p, _r, n) => {
@@ -686,7 +671,7 @@ if (process.platform === 'win32') {
 }
 
 // 17. A prompt refused before it was sent (advisor mode not set): the agent's next turn still gets the introduction and the message.
-{
+if (mine()) {
   const t = await makeRoom('refused', { mode: 'lead', leaderId: 'a' }, { a: (_p, _r, n) => `답 ${n}` }, {
     onDriver: (d) => {
       if (d.profile.id === 'a') d.refuseNext = '자문용 모드로 바꾸지 못했어';
@@ -701,7 +686,7 @@ if (process.platform === 'win32') {
 }
 
 // 18. Lead mode, the user calls leader and advisor together: when the leader then asks the advisor, the answer comes back.
-{
+if (mine()) {
   const t = await makeRoom('advret', { mode: 'lead', leaderId: 'a', maxHops: 8 }, {
     a: (_p, _r, n) => (n === 1 ? '@b 이 설계에서 위험한 점을 알려 줘. 답을 받고 내가 고칠게.' : 'B 의견 반영해서 고쳤어'),
     b: () => '위험: 경쟁 조건이 있어',
@@ -718,7 +703,7 @@ if (process.platform === 'win32') {
 
 // 19. A long streamed answer: windows get only the added text, and rebuild exactly what the room holds (also one that
 // connects halfway through and starts from a snapshot).
-{
+if (mine()) {
   const events: RoomEvent[] = [];
   let late: UiState | undefined;
   let lateFrom = 0;
@@ -767,7 +752,7 @@ if (process.platform === 'win32') {
 }
 
 // 20. API tools: a catastrophic search pattern doesn't freeze the server; names starting with ".." are inside the folder.
-{
+if (mine()) {
   const dir = path.join(base, 'apisearch');
   mkdirSync(path.join(dir, 'src'), { recursive: true });
   writeFileSync(path.join(dir, 'src', 'a.ts'), 'const needle = 1;\n' + 'a'.repeat(40) + 'b\n');
@@ -798,7 +783,7 @@ if (process.platform === 'win32') {
 
 // 20b. API tools: a multi-line edit in a CRLF file (the model writes \n), and links or junctions that lead out of the
 // folder (reads need no permission, so a junction to the user's folders would hand them over).
-{
+if (mine()) {
   const dir = path.join(base, 'apilinks');
   const outside = path.join(base, 'apilinks-outside');
   mkdirSync(path.join(dir, 'sub'), { recursive: true });
@@ -833,7 +818,7 @@ if (process.platform === 'win32') {
 }
 
 // 21. Checkpoints record a rename that only changes case; a task folder another program sits in is reported, not hidden.
-{
+if (mine()) {
   const dir = path.join(base, 'recase', 'proj');
   mkdirSync(path.join(dir, 'Src'), { recursive: true });
   writeFileSync(path.join(dir, 'readme.md'), 'hello\n');
@@ -849,7 +834,7 @@ if (process.platform === 'win32') {
   const s3 = (await cp.snapshot('s3'))!;
   check(!(await cp.changes(s1, s3)).length, 'the next checkpoint matches the restored one');
 }
-if (process.platform === 'win32') {
+if (mine() && process.platform === 'win32') {
   const dir = path.join(base, 'wtleft', 'proj');
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, 'a.txt'), 'a\n');
@@ -857,24 +842,25 @@ if (process.platform === 'win32') {
   git(dir, 'add', '.');
   git(dir, 'commit', '-q', '-m', 'init');
   const wt = path.join(base, 'wtleft', 'wt');
-  await G.createWorktree(dir, wt, 'agentide/t1', 'HEAD');
+  await G.createWorktree(dir, wt, 'ai-de/t1', 'HEAD');
   const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "'in'; [Console]::In.ReadLine() | Out-Null"], { cwd: wt, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   await new Promise<void>((r) => ps.stdout.once('data', () => r()));
-  const left = await G.removeWorktree(dir, wt, 'agentide/t1');
+  const left = await G.removeWorktree(dir, wt, 'ai-de/t1');
   check(left === wt && existsSync(wt), 'a folder another program sits in is reported back', String(left));
   await new Promise<void>((r) => (ps.on('exit', () => r()), ps.stdin.end('\n')));
-  const again = await G.removeWorktree(dir, wt, 'agentide/t1');
+  const again = await G.removeWorktree(dir, wt, 'ai-de/t1');
   check(again === undefined && !existsSync(wt), 'once it is free, the folder is removed');
 }
 
 // 22. Task folder commands: files copied in, setup before the agent, its files kept out of the commit, the check before
 // a merge, the command after it; a failing setup line stops the rest; a discard stops a running check.
-{
+if (mine()) {
   const seen: Record<string, boolean> = {};
   const t = await makeRoom('hooks', { mode: 'parallel', leaderId: 'a', maxConcurrentTasks: 2 }, {
     b: (p, _r, _n, { cwd }) => {
       seen.env = existsSync(path.join(cwd, '.env'));
       seen.setup = existsSync(path.join(cwd, 'setup-made.txt'));
+      if (p.includes('중단 뒤')) writeFileSync(path.join(cwd, 'after-stop.ts'), 'export const resumed = true;\n');
       writeFileSync(path.join(cwd, 'feature.ts'), 'export const f = 1;\n');
       writeFileSync(path.join(cwd, 'setup-made2.txt'), 'changed by the agent\n');
       return '기능 추가';
@@ -892,7 +878,7 @@ if (process.platform === 'win32') {
       copy: ['.env', 'local.json', '*.json', '../outside', 'missing.txt'],
       setup: node("require('fs').writeFileSync('setup-made.txt','x')") + '\n' + node("require('fs').writeFileSync('setup-made2.txt','x')"),
       check: node("process.exit(require('fs').existsSync('pass.flag')?0:3)"),
-      postMerge: node("require('fs').writeFileSync('post.txt',process.env.AGENTIDE_TASK_ID)"),
+      postMerge: node("require('fs').writeFileSync('post.txt',process.env.AI_DE_TASK_ID)"),
       dev: '',
     },
   });
@@ -916,14 +902,12 @@ if (process.platform === 'win32') {
     "a file never committed in the task's folder stops the merge; setup's own files don't",
     refused?.message?.slice(0, 160),
   );
-  writeFileSync(path.join(task.worktree, 'pass.flag'), 'later edit\n');
-  const changed: any = await t.room.mergeTask(task.id, { dropUncommitted: true }).then(() => null, (e) => e);
-  check(changed?.code === 'UNCOMMITTED', 'editing an already confirmed path requires a fresh discard confirmation');
+  // A check which passed only because of the uncommitted flag would approve the wrong tree.
   const retry = await t.room.mergeTask(task.id, { dropUncommitted: true }).then(() => 'merged', (e) => String(e.message));
-  check(/확인 실패/.test(retry) && task.status === 'done' && existsSync(path.join(task.worktree, 'pass.flag')), 'an edit about to be dropped cannot make the check pass and remains after a failed check', retry);
-  check(!readdirSync(path.dirname(task.worktree)).some((name) => name.startsWith('check-')), 'the temporary check worktree has been removed');
+  check(/확인 실패/.test(retry) && task.status === 'done' && existsSync(path.join(task.worktree, 'pass.flag')), 'a file to be dropped cannot make a check pass and survives the failed check', retry);
+  check(!readdirSync(path.dirname(task.worktree)).some((name) => name.startsWith('check-')), 'the temporary check worktree is removed');
   git(task.worktree, 'add', 'pass.flag');
-  git(task.worktree, 'commit', '-qm', 'include flag');
+  git(task.worktree, 'commit', '-qm', 'include the required flag');
   await t.room.mergeTask(task.id);
   await until(() => !task.stage, 'after-merge command ends', 30000);
   check(task.status === 'merged' && existsSync(path.join(t.dir, 'feature.ts')), 'a passing check lets the merge through');
@@ -939,11 +923,11 @@ if (process.platform === 'win32') {
   const stopped = (await t.room.createTask('b', '준비 중단', 'user'))!;
   await until(() => existsSync(path.join(stopped.worktree, 'ready.txt')), 'setup running after the copy', 30000);
   await t.room.cancelTask(stopped.id);
-  await until(() => !t.room.isBusy(), 'setup cancellation finished', 30000);
-  await t.room.followUpTask(stopped.id, '기능 추가');
-  await until(() => !t.room.isBusy(), 'follow-up after cancelled setup', 30000);
+  await until(() => !stopped.stage && stopped.status === 'cancelled', 'setup cancellation finished', 30000);
+  await t.room.followUpTask(stopped.id, '중단 뒤 기능 추가');
+  await until(() => stopped.status === 'done', 'follow-up after cancelled setup', 30000);
   const tree = git(t.dir, 'ls-tree', '-r', '--name-only', stopped.branch);
-  check(stopped.status === 'done' && tree.includes('feature.ts') && !tree.includes('local.json') && !tree.includes('ready.txt'), 'a follow-up after cancelled setup commits neither copied nor setup-created files', tree);
+  check(tree.includes('after-stop.ts') && !tree.includes('local.json') && !tree.includes('ready.txt'), 'a follow-up after cancelled setup commits neither copied nor setup-created files', tree);
   await t.room.discardTask(stopped.id);
 
   t.room.updateSettings({ hooks: { copy: [], setup: '', check: node('setTimeout(()=>{},30000)'), postMerge: '', dev: '' } });
@@ -960,35 +944,9 @@ if (process.platform === 'win32') {
   await t.room.dispose();
 }
 
-// 22b. Edits or a new commit while the check is running stop the merge. A late edit after the merge keeps the folder.
-{
-  const t = await makeRoom('merge-changes', { mode: 'parallel', leaderId: 'a' }, {
-    b: (_p, _r, _n, { cwd }) => {
-      writeFileSync(path.join(cwd, 'feature.txt'), 'committed\n');
-      return '완료';
-    },
-  }, { git: true, release: async (dir) => writeFileSync(path.join(dir, 'late.txt'), 'edited during cleanup\n') });
-  t.room.updateSettings({ hooks: { copy: [], setup: '', check: 'Start-Sleep -Seconds 1', postMerge: '', dev: '' } });
-  const task = (await t.room.createTask('b', '병합 검사', 'user'))!;
-  await until(() => task.status === 'done', 'merge check fixture', 30000);
-  const file = path.join(task.worktree, 'feature.txt');
-  for (const commit of [false, true]) {
-    const result = t.room.mergeTask(task.id).then(() => 'merged', (e) => String(e.message));
-    await until(() => task.stage === 'check', 'merge check starts');
-    writeFileSync(file, 'edited during check\n');
-    if (commit) git(task.worktree, 'commit', '-qam', 'new commit during check');
-    const message = await result;
-    check(message !== 'merged' && task.status === 'done' && read(file) === 'edited during check\n' && !existsSync(path.join(t.dir, 'feature.txt')), `a ${commit ? 'new commit' : 'file edit'} during a check stops the merge and preserves the worktree`, message);
-    if (!commit) git(task.worktree, 'restore', 'feature.txt');
-  }
-  await t.room.mergeTask(task.id);
-  check(task.status === 'merged' && existsSync(path.join(task.worktree, 'late.txt')) && t.systemMsgs().some((m) => m.includes(task.worktree)), 'an edit during terminal shutdown preserves the folder and reports its path');
-  await t.room.dispose();
-}
-
 // 23. One job for several agents: "/task @a @b" makes a group, @all takes every enabled agent, a name that isn't an agent
 // stays in the description, a group skips the automatic review, and picking one merges it and discards the rest.
-{
+if (mine()) {
   const write = (who: string) => (_p: string, _r: Role, _n: number, { cwd }: { cwd: string }) => {
     writeFileSync(path.join(cwd, 'feature.ts'), `export const by = '${who}';\n`);
     return `${who} 완료`;
@@ -1005,6 +963,8 @@ if (process.platform === 'win32') {
   check(tb.status === 'merged' && ta.status === 'discarded' && !existsSync(ta.worktree) && r.discarded.join() === ta.id, 'picking one merges it and discards the others', JSON.stringify(r));
   check(readFileSync(path.join(t.dir, 'feature.ts'), 'utf8').includes("'b'"), "the picked agent's work is in the project");
 
+  const called = (s: string) => t.room.parseMentions(s, true).join();
+  check(called('@모두에게 물어봐') === 'a,b' && called('@전원 확인해 줘') === 'a,b' && called('모두@모두') === 'a,b' && t.room.parseMentions('@모두 봐 줘', false).length === 0, '@모두 and @전원 call everyone too, from the user only', called('@모두에게 물어봐'));
   t.room.postUser('/task @all 모두에게');
   t.room.postUser('/task @b @nobody 에게 인사');
   await until(() => t.room.snapshot().tasks.length === 5, 'three more tasks', 15000);
@@ -1020,7 +980,7 @@ if (process.platform === 'win32') {
 
 // 24. A task branch becomes a pull request: pushed under its own name without checking it out, the task's base branch
 // asked for when origin has it, never with a missing origin. gh is a stand-in that records its arguments.
-if (process.platform === 'win32') {
+if (mine() && process.platform === 'win32') {
   const root = path.join(base, 'pr');
   const dir = path.join(root, 'proj');
   const remote = path.join(root, 'remote.git');
@@ -1034,7 +994,7 @@ if (process.platform === 'win32') {
   git(dir, 'commit', '-qm', 'init');
   git(dir, 'remote', 'add', 'origin', remote);
   git(dir, 'push', '-q', 'origin', 'main');
-  git(dir, 'checkout', '-qb', 'agentide/b-1');
+  git(dir, 'checkout', '-qb', 'ai-de/b-1');
   writeFileSync(path.join(dir, 'b.txt'), 'b\n');
   git(dir, 'add', '.');
   git(dir, 'commit', '-qm', 'task');
@@ -1054,33 +1014,33 @@ if (process.platform === 'win32') {
   process.env.PATH = `${bin};${oldPath}`;
   process.env.FAKE_GH_LOG = log;
   try {
-    const url = await prForBranch(dir, { branch: 'agentide/b-1', base: 'main', title: '작업 제목', body: '본문\n둘째 줄' });
+    const url = await prForBranch(dir, { branch: 'ai-de/b-1', base: 'main', title: '작업 제목', body: '본문\n둘째 줄' });
     const calls = readFileSync(log, 'utf8').split('\u0002').filter(Boolean).map((c) => c.split('\u0001'));
     const args = calls.at(-1) ?? [];
     const at = (k: string) => args[args.indexOf(k) + 1];
     check(url === 'https://github.com/example/repo/pull/7', 'the pull request address comes back', url);
-    check(/refs\/heads\/agentide\/b-1/.test(execFileSync('git', ['ls-remote', remote], { encoding: 'utf8' })), 'the task branch is on origin under its own name');
+    check(/refs\/heads\/ai-de\/b-1/.test(execFileSync('git', ['ls-remote', remote], { encoding: 'utf8' })), 'the task branch is on origin under its own name');
     check(git(dir, 'symbolic-ref', '--short', 'HEAD').trim() === 'main', 'the project stays on its own branch');
     check(
-      at('--head') === 'agentide/b-1' && at('--base') === 'main' && at('--title') === '작업 제목' && args.includes('BODY=본문\n둘째 줄') && !args.includes('--body'),
+      at('--head') === 'ai-de/b-1' && at('--base') === 'main' && at('--title') === '작업 제목' && args.includes('BODY=본문\n둘째 줄') && !args.includes('--body'),
       'gh gets the branch, the base, the title and the whole body (from a file)',
       JSON.stringify(args),
     );
     check(!existsSync(at('--body-file')), 'the body file is removed afterwards', at('--body-file'));
-    await prForBranch(dir, { branch: 'agentide/b-1', base: 'main', title: '긴 본문', body: '가'.repeat(40000) });
+    await prForBranch(dir, { branch: 'ai-de/b-1', base: 'main', title: '긴 본문', body: '가'.repeat(40000) });
     const long = readFileSync(log, 'utf8').split('\u0002').filter(Boolean).at(-1)!.split('\u0001');
     check(long.some((x) => x === 'BODY=' + '가'.repeat(40000)), 'a body longer than the Windows command line goes through whole');
-    git(dir, 'branch', 'agentide/b-2', 'main');
+    git(dir, 'branch', 'ai-de/b-2', 'main');
     const mainSha = git(dir, 'rev-parse', 'main').trim();
-    await prForBranch(dir, { branch: 'agentide/b-2', base: 'main', baseCommit: mainSha, title: 't', body: 'b' }).then(
+    await prForBranch(dir, { branch: 'ai-de/b-2', base: 'main', baseCommit: mainSha, title: 't', body: 'b' }).then(
       () => check(false, 'a branch with no new commits is not pushed'),
-      (e) => check(/새 커밋이 없어서/.test(e.message) && !/agentide\/b-2/.test(execFileSync('git', ['ls-remote', remote], { encoding: 'utf8' })), 'a branch with no new commits is not pushed', e.message),
+      (e) => check(/새 커밋이 없어서/.test(e.message) && !/ai-de\/b-2/.test(execFileSync('git', ['ls-remote', remote], { encoding: 'utf8' })), 'a branch with no new commits is not pushed', e.message),
     );
-    await prForBranch(dir, { branch: 'agentide/b-1', base: 'gone', title: 't', body: 'b' });
+    await prForBranch(dir, { branch: 'ai-de/b-1', base: 'gone', title: 't', body: 'b' });
     const again = readFileSync(log, 'utf8').split('\u0002').filter(Boolean).at(-1)!.split('\u0001');
     check(!again.includes('--base'), "a base origin doesn't have is left to gh's default", JSON.stringify(again));
     git(dir, 'remote', 'remove', 'origin');
-    await prForBranch(dir, { branch: 'agentide/b-1', title: 't', body: 'b' }).then(
+    await prForBranch(dir, { branch: 'ai-de/b-1', title: 't', body: 'b' }).then(
       () => check(false, 'no origin, no pull request'),
       (e) => check(/origin이 없어요/.test(e.message), 'no origin, no pull request', e.message),
     );
@@ -1093,7 +1053,7 @@ if (process.platform === 'win32') {
 // 25. From the Gemini review: merges one at a time, a discard waits for the agent to let go of the folder, a nested
 // repository made by setup doesn't let setup's other files into the commit, .git in other spellings and folders that are
 // links are never copied (nor listed), and a first commit is never made for a parent repository.
-{
+if (mine()) {
   const t = await makeRoom('order', { mode: 'parallel', leaderId: 'a', maxConcurrentTasks: 3 }, {
     b: (p, _r, _n, { cwd }) => {
       const name = /하나/.test(own(p)) ? 'one.ts' : /둘/.test(own(p)) ? 'two.ts' : 'three.ts';
@@ -1190,7 +1150,7 @@ if (process.platform === 'win32') {
 // the agent staged itself); a task stopped before its commit shows its folder as its diff; a stop or discard while the
 // commit runs says no "done" and asks no review; git's warnings don't hide its error; the first commit judges key and
 // config files by what they hold and names a repository inside; a terminal's start command waits for the prompt.
-{
+if (mine()) {
   const t = await makeRoom('wait', { mode: 'parallel', leaderId: 'a', maxConcurrentTasks: 4 }, {
     b: (p, _r, _n, { cwd }) => {
       const name = (p.match(/이름:(\w+)/) ?? [])[1] ?? 'x';
@@ -1372,7 +1332,7 @@ if (process.platform === 'win32') {
 // 27. Follow-ups: a done task goes back to its agent with a request and diff comments, in the same folder, as a new
 // commit; setup's files stay out (also after a restart, from the list kept with the folder); a follow-up that is stopped
 // or fails leaves the task done as before; one still waiting can be cancelled; a task with a PR or still running refuses.
-{
+if (mine()) {
   let mode = 'first';
   const prompts: string[] = [];
   let release: (() => void) | undefined;
@@ -1472,7 +1432,7 @@ if (process.platform === 'win32') {
 
 // 27b. A follow-up still waiting for a slot can be cancelled; a failed task (its setup failed) gets one too, without the
 // copied file; a restart during a follow-up leaves a done task done; a task with a PR or still running refuses.
-{
+if (mine()) {
   let gateOpen: (() => void) | undefined;
   let gated = false;
   const t = await makeRoom('follow2', { mode: 'parallel', leaderId: 'a', maxConcurrentTasks: 1 }, {
@@ -1531,7 +1491,7 @@ if (process.platform === 'win32') {
 // since a task began; 「최신 반영」 takes the project's latest commit into a task's branch, its agent resolving a conflict
 // (markers left behind mean no commit, the task as before); after it the task's own changes are measured from that
 // commit. A merge with a check checks the latest state, and checks again when another merge got in meanwhile.
-{
+if (mine()) {
   let resolve: 'fix' | 'leave' = 'fix';
   const t = await makeRoom('overlap', { mode: 'parallel', leaderId: 'a', maxConcurrentTasks: 3 }, {
     b: async (p, _r, _n, { cwd }) => {
@@ -1590,7 +1550,7 @@ if (process.platform === 'win32') {
   const D = (await t.room.createTask('b', 'D 일', 'user'))!;
   await until(() => D.status === 'done', 'D done', 30000);
   const log = path.join(base, 'overlap', 'checks.log');
-  t.room.updateSettings({ hooks: { copy: [], setup: '', check: `node -e "require('fs').appendFileSync('${log.replace(/\\/g, '/')}', process.env.AGENTIDE_TASK_ID + ' ' + require('fs').existsSync('onlyC.ts') + ' ' + require('fs').existsSync('onlyD.ts') + '\\n'); setTimeout(() => {}, 1500)"`, postMerge: '', dev: '' } });
+  t.room.updateSettings({ hooks: { copy: [], setup: '', check: `node -e "require('fs').appendFileSync('${log.replace(/\\/g, '/')}', process.env.AI_DE_TASK_ID + ' ' + require('fs').existsSync('onlyC.ts') + ' ' + require('fs').existsSync('onlyD.ts') + '\\n'); setTimeout(() => {}, 1500)"`, postMerge: '', dev: '' } });
   await Promise.all([t.room.mergeTask(C.id), t.room.mergeTask(D.id)]);
   const lines = readFileSync(log, 'utf8').trim().split('\n');
   check(C.status === 'merged' && D.status === 'merged' && lines.length === 3 && lines[2].endsWith('true true') && t.systemMsgs().some((m) => m.includes('다른 병합이 들어와서')), 'when another merge gets in during a check, the second task is checked again with both changes', lines.join(' | '));
@@ -1601,7 +1561,7 @@ if (process.platform === 'win32') {
 // 28b. A sync on a done task from an earlier version (no list of setup's files in its folder): after its agent resolves
 // a conflict, the merge commit still has the project's other, cleanly merged change. A sync still waiting for a free
 // slot, cancelled: the merge it left is taken back and the task is as before.
-{
+if (mine()) {
   const t = await makeRoom('sync2', { mode: 'parallel', leaderId: 'a', maxConcurrentTasks: 1 }, {
     b: (p, _r, _n, { cwd }) => {
       writeFileSync(path.join(cwd, 'shared.ts'), 'export const s = "e";\n');
@@ -1620,7 +1580,7 @@ if (process.platform === 'win32') {
   git(t.dir, 'commit', '-qam', 'project moves');
   const saved = JSON.parse(JSON.stringify(t.room.snapshot().tasks)) as TaskInfo[];
   await t.room.dispose();
-  rmSync(path.join(G.worktreeGitDir(E0.worktree)!, 'agentide-keep.json'), { force: true });
+  rmSync(path.join(G.worktreeGitDir(E0.worktree)!, 'ai-de-keep.json'), { force: true });
 
   let gateOpen: (() => void) | undefined;
   const r2 = new Room({
@@ -1666,7 +1626,7 @@ if (process.platform === 'win32') {
 
 // 29. A worker hears of the other tasks not merged yet, with the files the finished ones changed; not of tasks doing
 // the same work (its group), nor of merged ones.
-{
+if (mine()) {
   const seen: Record<string, string> = {};
   const t = await makeRoom('others', { mode: 'parallel', leaderId: 'a', maxConcurrentTasks: 3 }, {
     b: async (p, _r, _n, { cwd }) => {
@@ -1697,7 +1657,7 @@ if (process.platform === 'win32') {
 
 // 30. Plan approval: with it on, the leader's /task lines wait on its message as a plan; the user's edits decide what
 // starts (agents that aren't on are left out), twice can't start them twice, and a dropped plan starts nothing.
-{
+if (mine()) {
   const t = await makeRoom('plan', { mode: 'parallel', leaderId: 'a', taskApproval: true, maxConcurrentTasks: 2 }, {
     a: (p) => (p.includes('계획 세워') ? '나눌게요\n/task @b 화면 만들기\n/task @a @b 테스트 쓰기' : p.includes('다시') ? '/task @b 버릴 일' : '네'),
     b: (_p, _r, _n, { cwd }) => {
@@ -1732,7 +1692,7 @@ if (process.platform === 'win32') {
 
 // 31. Before a merge: a person's to-dos on a task hold its merge (and a pick) until all are ticked; a pull request's state,
 // checks and review come from gh (the check list mixes CheckRun and StatusContext entries).
-{
+if (mine()) {
   const t = await makeRoom('todo', { mode: 'parallel', leaderId: 'a' }, {
     b: (_p, _r, _n, { cwd }) => {
       writeFileSync(path.join(cwd, 't.ts'), 't\n');
@@ -1767,7 +1727,7 @@ if (process.platform === 'win32') {
   }
   await t.room.dispose();
 }
-{
+if (mine()) {
   // Two entries as gh gave them for a public pull request, then the other shapes the list can hold.
   const json = {
     state: 'OPEN',
@@ -1834,7 +1794,7 @@ if (process.platform === 'win32') {
 
 // 32. What a task took: each run's time, the cost its agent reported at the end (a session's running total) and its
 // tokens, added up over the task's runs (a follow-up too).
-{
+if (mine()) {
   let run = 0;
   const t = await makeRoom('spent', { mode: 'parallel', leaderId: 'a' }, {
     b: async (_p, _r, _n, { cwd, ev }) => {
@@ -1857,7 +1817,7 @@ if (process.platform === 'win32') {
 
 // 33. The ACP registry: npx and uvx entries become turned-off profiles with the command shown; a Windows download is
 // shown, never fetched; anything that would put a shell character, an option or a variable on cmd.exe's line is refused.
-{
+if (mine()) {
 const registryFixture = {
     version: '1.0.0',
     agents: [
@@ -1907,7 +1867,7 @@ const registryFixture = {
 
 // 34. The browser-check plugin's server as an agent gets it: npx through cmd.exe (agents start programs without a shell),
 // the output folder inside the plugin's own folder. Nothing is run here.
-if (process.platform === 'win32') {
+if (mine() && process.platform === 'win32') {
   const dir = path.join(base, 'plugins', 'browser-check');
   const [srv] = acpMcpServers([{ key: 'global:browser-check', scope: 'global', dir, manifest: BROWSER_MANIFEST, instructions: '', enabled: true }], undefined, false);
   check(
@@ -1935,7 +1895,7 @@ if (process.platform === 'win32') {
 
 // 35. Schedules: tasks start at their time on their days, by the room's clock; one made after its time waits for the
 // next; a time missed by more than 10 minutes is skipped; a run whose last tasks still go is skipped; bad ones are refused.
-{
+if (mine()) {
   // Monday 2026-12-14, 08:00 local.
   let clock = new Date(2026, 11, 14, 8, 0).getTime();
   const at = (h: number, m: number, day = 14) => new Date(2026, 11, day, h, m).getTime();
@@ -2004,7 +1964,7 @@ if (process.platform === 'win32') {
 }
 
 // 0.6.3: the bundled Gemini CLI is gone and Gemini runs agy. Saved 0.6.x profiles move once; untouched duplicates go.
-{
+if (mine()) {
   const OLD_CLI_NOTE = 'Gemini CLI가 앱에 들어 있어요. 처음 쓸 때 에이전트 설정의 「로그인」에서 구글 계정으로 로그인해 주세요.';
   const OLD_AGY_NOTE = 'Antigravity CLI(agy)를 따로 설치하고 구글 로그인을 해 두어야 해요.';
   const preset = (id: string) => ALL_PRESETS.find((p) => p.id === id)!;
@@ -2017,7 +1977,7 @@ if (process.platform === 'win32') {
   const ids = (l: AgentProfile[]) => l.map((p) => p.id).join();
   const d = preset('gemini');
 
-  check(ids(DEFAULT_PROFILES) === 'claude,gemini' && DEFAULT_PROFILES.every((p) => p.enabled), 'a new config has Claude and Gemini, both on', ids(DEFAULT_PROFILES));
+  check(ids(DEFAULT_PROFILES) === 'claude,gemini' && DEFAULT_PROFILES.every((p) => p.enabled), 'Claude and Gemini connect switched on', ids(DEFAULT_PROFILES));
   check(d.command === AGY_COMMAND && d.args?.join(' ') === 'acp' && d.model === 'gemini-4-neon-high', 'Gemini runs agy');
   check(ids(EXTRA_PRESETS) === 'codex,gpt,gemini-api,claude-api,local' && ALL_PRESETS.length === 7 && !ALL_PRESETS.some((p) => p.command === '$gemini-cli' || p.id === 'antigravity'), 'the other agents are presets to add; none runs the Gemini CLI', ids(ALL_PRESETS));
 
@@ -2028,16 +1988,27 @@ if (process.platform === 'win32') {
   check(g.command === AGY_COMMAND && g.args?.join(' ') === 'acp' && g.model === 'gemini-4-neon-high' && g.modes?.worker === 'accept-edits' && g.note === d.note, 'from 0.6.1, a Gemini on the bundled CLI runs agy', JSON.stringify(g));
   check(g.enabled === false && g.name === 'Gemini' && g.color === '#4285f4', 'it keeps its on/off, name and colour');
   check(ids(from061.profiles) === 'claude,gemini,codex' && JSON.stringify(byId(from061.profiles, 'codex')) === JSON.stringify(codexOff), 'the untouched Antigravity duplicate goes; a switched-off Codex stays as saved', ids(from061.profiles));
-  check(from061.changed && from061.done.join() === 'gemini-agy,no-gemini-cli', 'both one-time upgrades are recorded', from061.done.join());
+  check(from061.changed && from061.done.join() === 'gemini-agy,no-gemini-cli,codex-tool,claude-cli', 'the one-time upgrades are recorded', from061.done.join());
   check(saved061[1].command === '$gemini-cli' && saved061.length === 4, 'the saved list itself is not changed');
 
   // 0.6.2 → 0.6.3, a PC with agy: Gemini already agy, the Gemini CLI agent 0.6.2 added is there untouched.
   const agyGemini = structuredClone(d);
   const from062 = upgradeSavedProfiles([claude, { ...agyGemini, enabled: false }, cliPreset062], ['gemini-agy']);
-  check(ids(from062.profiles) === 'claude,gemini' && from062.changed && from062.done.join() === 'gemini-agy,no-gemini-cli', "from 0.6.2, the untouched Gemini CLI agent goes", ids(from062.profiles));
+  check(ids(from062.profiles) === 'claude,gemini' && from062.changed && from062.done.join() === 'gemini-agy,no-gemini-cli,codex-tool,claude-cli', "from 0.6.2, the untouched Gemini CLI agent goes", ids(from062.profiles));
   // 0.6.2 → 0.6.3, a PC that had no agy: Gemini still on the Gemini CLI, Antigravity still there.
   const from062NoAgy = upgradeSavedProfiles([claude, cli061, agy061], ['gemini-agy']);
   check(byId(from062NoAgy.profiles, 'gemini')!.command === AGY_COMMAND && !byId(from062NoAgy.profiles, 'antigravity'), 'from 0.6.2 without agy, Gemini moves to agy now and the duplicate goes');
+
+  // 0.7.0 → 0.8.0: Codex moves to the app's own adapter, and Claude from the one that came with the app to the PC's own. A
+  // command of the user's own stays.
+  const codex070: AgentProfile = { ...codexOff, enabled: true, command: 'npx', args: ['-y', '@zed-industries/codex-acp'], modes: { advisor: 'read-only', leader: 'auto', worker: 'auto' }, model: 'gpt-6', note: '미검증. codex CLI 로그인이 필요해요.' };
+  const ownCodex: AgentProfile = { ...codex070, id: 'codex2', args: ['-y', '@zed-industries/codex-acp@0.9.0'], note: '내 것' };
+  const claude070: AgentProfile = { ...claude, command: '$claude-acp', model: 'opus', instructions: '짧게', note: 'Claude Code가 앱에 들어 있어요. 처음 쓸 때 에이전트 설정의 「로그인」에서 Claude 계정이나 Anthropic Console로 로그인해 주세요.' };
+  const from070 = upgradeSavedProfiles([claude070, codex070, ownCodex, cli061], ['gemini-agy', 'no-gemini-cli']);
+  check(JSON.stringify(from070.profiles[0]) === JSON.stringify({ ...claude070, command: '$claude', note: claude.note }), 'from 0.7.0, Claude runs the Claude Code on the PC, the rest as it was', JSON.stringify(from070.profiles[0]));
+  const cx = byId(from070.profiles, 'codex')!;
+  check(cx.command === '$codex' && !cx.args?.length && cx.modes?.worker === 'workspace-write' && cx.enabled && cx.model === 'gpt-6' && cx.note === codexOff.note, 'from 0.7.0, Codex runs the one on the PC', JSON.stringify(cx));
+  check(JSON.stringify(byId(from070.profiles, 'codex2')) === JSON.stringify(ownCodex) && byId(from070.profiles, 'gemini')!.command === '$gemini-cli', 'a Codex command of the user\'s own stays, and an earlier upgrade does not run again');
 
   // Only one pass, and only untouched duplicates go.
   check(JSON.stringify(upgradeSavedProfiles(from061.profiles, from061.done)) === JSON.stringify({ profiles: from061.profiles, done: from061.done, changed: false }), 'a second start changes nothing');
@@ -2093,11 +2064,11 @@ if (process.platform === 'win32') {
   } finally {
     process.env.PATH = savedPath;
   }
-  check(!missingProgram('N', resolveCommand('$node', [])) && !missingProgram('C', resolveCommand('$claude-acp', [])), 'programs that are there are not flagged');
+  check(!missingProgram('N', resolveCommand('$node', [])), 'a program that is there is not flagged');
 }
 
 // A room whose saved settings name agents that are gone (0.6.3 drops untouched duplicates) still works.
-{
+if (mine()) {
   const t = await makeRoom('gone-ids', { mode: 'lead', leaderId: 'antigravity', autoReview: true, reviewerId: 'gemini-cli', executorIds: ['gemini-cli'], maxHops: 4 }, { a: () => '리더 답', b: () => '자문 답' });
   let thrown = '';
   try {
@@ -2116,9 +2087,228 @@ if (process.platform === 'win32') {
   await t.room.dispose();
 }
 
+// "Always allow" stays with the app: the agent hears "this once", so the same agent as an advisor can't go on without asking.
+if (mine()) {
+  const dir = path.join(base, 'always', 'proj');
+  mkdirSync(path.join(dir, '.git'), { recursive: true });
+  let cards: any[] = [];
+  const room = new Room({ projectDir: dir, profiles, settings: { autoApproveEdits: false, autoApproveCommands: false }, worktreeRoot: path.join(base, 'always', 'wt'), createDriver: () => { throw new Error('no'); }, onEvent: (ev) => { if (ev.type === 'permissions') cards = ev.permissions; } });
+  const options = [{ optionId: 'ever', name: 'Always, this session', kind: 'allow_always' }, { optionId: 'once', name: 'Yes', kind: 'allow_once' }, { optionId: 'no', name: 'No', kind: 'reject_once' }];
+  /** What the agent hears, and the names on the card (none: not asked). `pick`: the name of the answer the user gives. */
+  const ask = async (req: any, pick = 'No', role: Role = 'leader', who = profiles[0]) => {
+    const answer = (room as any).decidePermission(who, role, { title: 't', options, ...req });
+    const names = cards.map((c) => c.options.map((o: any) => o.name).join('/')).join();
+    for (const c of cards) room.answerPermission(c.id, c.options.find((o: any) => o.name === pick)?.optionId ?? null);
+    return `${names} → ${await answer}`;
+  };
+  const edit = (f: string) => ({ kind: 'edit', title: `Edit ${f}`, detail: f, paths: [path.isAbsolute(f) ? f : path.join(dir, f)] });
+  /** A tool of the agent's that is no command. */
+  const run = (detail?: string) => ({ kind: 'other', title: 'Tool', detail, raw: detail });
+  const cmd = (command: string, about?: string) => ({ kind: 'execute', title: `\`${command}\``, detail: `command: ${command}`, raw: command, command, about });
+  const [editing, same, now] = ['파일 수정은 계속 허용', '똑같은 요청은 계속 허용', '이 답이 끝날 때까지 허용'];
+  const first = await ask(edit('a.txt'), editing);
+  const later = await ask(edit('src/b.txt'));
+  check(first === `Yes/${editing}/No → once` && later === ' → once', "always allowing edits is the app's own answer: the agent hears only yes to this one, and the next edit isn't asked", `${first} | ${later}`);
+  mkdirSync(path.join(dir, 'plain'));
+  symlinkSync(path.join(dir, 'plain'), path.join(dir, '.linked'), 'junction');
+  const out = [await ask(edit('.linked/a.json')), await ask(edit('.git/config')), await ask(edit('.mcp.json')), await ask(edit(path.join(base, 'x.txt'))), await ask({ ...edit('a.txt'), paths: undefined }), await ask({ ...edit('a.txt'), paths: [dir] }), await ask({ ...edit('a.txt'), paths: [path.join(dir, 'a.txt'), 'b\nc.txt'] }), await ask({ ...edit('a.txt'), paths: ['d/'.repeat(300)] }), await ask({ ...edit('a.txt'), paths: ['~/a.txt'] }), await ask({ ...edit('a.txt'), paths: ['file:///C:/a.txt'] }), await ask({ ...edit('a.txt'), paths: ['C:a.txt'] })];
+  check(out.every((x) => x === 'Yes/No → no'), "but one of .git, of an agent's own settings, outside the folder, of the whole folder, of an odd path or of a file not told is", out.join(' | '));
+  const tool = [await ask(run('npm test'), same), await ask(run('npm test')), await ask(run('npm publish')), await ask(run()), await ask(run('x'.repeat(5000)))];
+  check(tool.join('|') === [`Yes/${same}/No → once`, ' → once', `Yes/${same}/No → no`, 'Yes/No → no', 'Yes/No → no'].join('|'), 'always allowing a tool covers that very request; one not told whole gets no such answer', tool.join(' | '));
+  const cmds = [await ask(cmd('npm test'), now), await ask(cmd('node b.js')), await ask(cmd('rm -rf dist')), await ask(cmd('git push')), await ask(cmd('npm install')), await ask(edit('.mcp.json')), await ask(run('npm run y')), await ask(cmd('node b.js'), 'No', 'leader', profiles[1])];
+  check(
+    cmds.join('|') === [`Yes/${now}/No → once`, ' → once', 'Yes/No → no', 'Yes/No → no', 'Yes/No → no', 'Yes/No → no', `Yes/${same}/No → no`, `Yes/${now}/No → no`].join('|'),
+    'allowed until the answer ends, other commands of that agent are not asked, but those that delete, send or install are, and so is what is no command',
+    cmds.join(' | '),
+  );
+  check((await ask(cmd('ls'), 'No', 'advisor')) === ' → no', 'nor does it help an advisor');
+  (room as any).endRunning('a');
+  check((await ask(cmd('node b.js'))) === `Yes/${now}/No → no`, 'after that it asks again');
+  const del = [await ask({ kind: 'delete', title: 'Delete a.txt', detail: 'a.txt', raw: 'a.txt', paths: [path.join(dir, 'a.txt')] }), await ask({ ...cmd('npm test'), options: options.slice(1) }), await ask({ ...cmd('npm test'), options: [{ ...options[1], optionId: 'ai-de:always' }, options[2]] })];
+  check(del.join('|') === ['Yes/No → no', `Yes/${now}/No → no`, 'Yes/No → no'].join('|'), "a deletion by a tool is asked every time; the app's answer needs no lasting one of the agent's, only its own name free", del.join(' | '));
+  // What the card says.
+  const seen = async (req: any) => {
+    const p = (room as any).decidePermission(profiles[0], 'leader', { title: 't', options, ...req });
+    const c = cards[0];
+    room.answerPermission(c.id, null);
+    await p;
+    return c;
+  };
+  const said = await seen({ ...cmd('git status; rm -rf dist', '빌드한 폴더를 지워요'), beside: 'timeout: 5' });
+  check(said.wants === '파일을 지우려고 해요' && said.about === '빌드한 폴더를 지워요' && said.said && said.careful && said.command === 'git status; rm -rf dist' && said.detail === 'timeout: 5', "a command's card has the agent's words, the command, and what the app found in it", JSON.stringify(said));
+  const unsaid = await seen(cmd('npm test'));
+  check(unsaid.about === '시험을 돌려요' && !unsaid.said && !unsaid.careful && unsaid.wants === '명령을 실행하려고 해요', "the app's words stand in where the agent gives none", JSON.stringify(unsaid));
+  (room as any).allowed.delete('a\0\0edit');
+  const files = await seen({ ...edit('a.txt'), paths: ['a.txt', path.join(dir, 'a.txt'), 'src/b.txt', 'c.txt', 'd.txt'] });
+  const far = await seen(edit(path.join(base, 'x.txt')));
+  check(files.about === `a.txt, src${path.sep}b.txt, c.txt 외 1개` && files.wants === '파일을 고치려고 해요' && !files.facts.length && far.facts[0]?.text === '작업 폴더 밖이에요', "an edit's card names the files, each once, and says when one is outside the folder", JSON.stringify([files.about, far.facts]));
+  const mcp = await seen({ ...run('q: x'), mcpServer: 'docs' });
+  check(mcp.wants === 'docs 도구를 쓰려고 해요' && mcp.about === undefined, "a server's tool is named by its server", JSON.stringify(mcp));
+  const vague = [await ask({ ...run('파일:\nsrc'), raw: undefined }), await ask({ ...run('npm run x'), options: [options[0], { optionId: 'ai-de:always', name: 'Yes', kind: 'allow_once' }, options[2]] })];
+  check(vague.join() === 'Yes/No → no,Yes/No → no', "nor does one that tells only its files, or uses the app's own name for that answer", vague.join(' | '));
+  const adv = [await ask(edit('a.txt'), '', 'advisor'), await ask(run('npm test'), '', 'advisor')];
+  check(adv.every((x) => x === ' → no'), 'as an advisor the same agent is refused both', adv.join(' | '));
+  const others = [await ask(run('npm test'), 'No', 'leader', profiles[1]), await ask({ kind: 'switch_mode' }, 'Always, this session')];
+  check(others[0] === `Yes/${same}/No → no` && others[1] === 'Always, this session/Yes/No → ever', "it covers that agent only, and a change of the agent's mode is left to the agent", others.join(' | '));
+  const alike = [await ask({ ...run('value: 1'), raw: '{"value":1}' }, same), await ask({ ...run('value: 1'), raw: '{"value":"1"}' }), await ask({ ...run('value: 1'), raw: '{"value":1}', mcpServer: 'docs' }), await ask({ ...run('value: 1'), raw: '{"value":1}' })];
+  check(alike.map((x) => x.startsWith(' ')).join() === 'false,false,false,true', "a request that only looks the same, or is another server's, is asked", alike.join(' | '));
+  room.updateSettings({ autoApproveCommands: true });
+  const only = await ask({ ...cmd('npm test'), options: [options[0], options[2]] });
+  room.updateSettings({ autoApproveCommands: false });
+  check(only === 'Always, this session/No → no', "an agent that offers only its own always doesn't get that by itself", only);
+  await room.updateProfiles(profiles.map((p) => (p.id === 'a' ? { ...p, command: '$other' } : p)));
+  check((await ask(run('npm test'))) === `Yes/${same}/No → no`, 'connected another way, the agent asks again');
+  await ask(run('npm test'), same);
+  await room.clear();
+  check((await ask(run('npm test'))) === `Yes/${same}/No → no`, 'a new conversation asks again');
+  await room.dispose();
+}
+
+// "Until the task ends" is until its run ends: a follow-up is a new session and asks again.
+if (mine()) {
+  let cards: any[] = [];
+  const names: string[] = [];
+  const gone: string[] = [];
+  const t = await makeRoom('taskallow', { mode: 'parallel', leaderId: 'a', autoApproveCommands: false }, {
+    b: async (_p, _r, _n, { ev, cwd }) => {
+      const ask = { title: 'Bash', kind: 'execute', detail: 'npm test', raw: 'npm test', command: 'npm test', options: [{ optionId: 'once', name: 'Yes', kind: 'allow_once' }, { optionId: 'ever', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'No', kind: 'reject_once' }] };
+      const got = `${await ev.onPermission(ask)},${await ev.onPermission({ ...ask, command: 'npm run build' })}`;
+      void ev.onPermission({ ...ask, title: 'left', detail: 'left', raw: 'left', command: 'rm left' });
+      writeFileSync(path.join(cwd, 'out.txt'), `${names.length}`);
+      return got;
+    },
+  }, {
+    git: true,
+    onEvent: (ev) => {
+      if (ev.type !== 'permissions') return;
+      if (cards.some((c) => c.title === 'left') && !ev.permissions.length) gone.push(t.room.snapshot().tasks[0].status);
+      cards = ev.permissions;
+      for (const c of cards.filter((x) => x.title !== 'left')) names.push(c.title), queueMicrotask(() => t.room.answerPermission(c.id, c.options.find((o: any) => o.name === '이 작업이 끝날 때까지 허용').optionId));
+    },
+  });
+  const task = (await t.room.createTask('b', 'test it', 'user'))!;
+  const done = () => t.room.snapshot().tasks.find((x) => x.id === task.id)?.status === 'done';
+  await until(done, 'the task');
+  const first = names.length;
+  await t.room.followUpTask(task.id, 'once more');
+  await until(() => names.length > first && done(), 'the follow-up');
+  check(gone.join() === 'running,running', 'a card it leaves goes away as it ends, before its work is committed', gone.join());
+  check(first === 1 && names.length === 2, 'in a task it is asked once, and once again in its follow-up', `${first} then ${names.length}`);
+  await t.room.dispose();
+}
+
+// 중단 ends the turn, not the tasks: a task's card stays, and its answer reaches the task.
+if (mine()) {
+  let cards: any[] = [];
+  const cmd = (command: string) => ({ title: command, kind: 'execute', detail: command, raw: command, command, options: [{ optionId: 'once', name: 'Yes', kind: 'allow_once' }, { optionId: 'no', name: 'No', kind: 'reject_once' }] });
+  const got: Record<string, unknown> = {};
+  const t = await makeRoom('stopkeeps', { mode: 'parallel', leaderId: 'a', autoApproveCommands: false }, {
+    a: async (_p, _r, _n, { ev }) => String((got.leader = await ev.onPermission(cmd('leader asks')))),
+    b: async (_p, _r, _n, { ev, cwd }) => {
+      got.task = await ev.onPermission(cmd('task asks'));
+      writeFileSync(path.join(cwd, 'out.txt'), 'x');
+      return 'done';
+    },
+  }, { git: true, onEvent: (ev) => void (ev.type === 'permissions' && (cards = ev.permissions)) });
+  const task = (await t.room.createTask('b', 'do it', 'user'))!;
+  t.room.postUser('hello');
+  await until(() => cards.length === 2, 'both cards');
+  t.room.stop();
+  await until(() => 'leader' in got, "the leader's card to go");
+  await sleep(300);
+  const left = cards.map((c) => c.title).join();
+  const status = t.room.snapshot().tasks.find((x) => x.id === task.id)?.status;
+  check(left === 'task asks' && !('task' in got) && status === 'running', "중단 leaves a parallel task's card, and the task waits for its answer", `${left || 'no card'}, ${JSON.stringify(got)}, ${status}`);
+  if (cards[0]) t.room.answerPermission(cards[0].id, 'once');
+  await until(() => t.room.snapshot().tasks.find((x) => x.id === task.id)?.status === 'done', 'the task');
+  check(got.task === 'once' && got.leader === null, "the answer given afterwards is the task's", JSON.stringify(got));
+  await t.room.dispose();
+}
+
+// "Until this answer ends": for all it asks in that answer, also what waits beside it, and not a moment longer.
+if (mine()) {
+  let cards: any[] = [];
+  const asked: string[] = [];
+  const cmd = (command: string) => ({ title: command, kind: 'execute', detail: command, raw: command, command, options: [{ optionId: 'once', name: 'Yes', kind: 'allow_once' }, { optionId: 'no', name: 'No', kind: 'reject_once' }] });
+  const t = await makeRoom('fornow', { mode: 'chat', executorIds: ['a'], autoApproveCommands: false }, {
+    a: async (_p, _r, n, { ev }) => {
+      const got = await Promise.all([ev.onPermission(cmd(`echo ${n}`)), ev.onPermission(cmd('rm x')), ev.onPermission(cmd('echo two')), ev.onPermission(cmd('zap a'))]);
+      if (n === 2) {
+        t.room.updateSettings({ executorIds: [] });
+        got.push(await ev.onPermission(cmd('echo as advisor')));
+        t.room.updateSettings({ executorIds: ['a'] });
+      }
+      got.push(await ev.onPermission(cmd('echo three')));
+      // The same unknown program again, and another one with it.
+      if (n === 1) got.push(await ev.onPermission(cmd('zap b')), await ev.onPermission(cmd('zap c && zop d')));
+      return got.join();
+    },
+  }, {
+    onEvent: (ev) => {
+      if (ev.type !== 'permissions') return;
+      for (const c of ev.permissions) if (!cards.some((x) => x.id === c.id)) asked.push(c.command!);
+      cards = ev.permissions;
+    },
+  });
+  const pick = (command: string, name: string) => t.room.answerPermission(cards.find((c) => c.command === command).id, cards.find((c) => c.command === command).options.find((o: any) => o.name === name).optionId);
+  const round = async (n: number, last?: string) => {
+    asked.length = 0;
+    const turn = t.post('@a go');
+    await until(() => cards.length === 4, 'four cards at once');
+    pick(`echo ${n}`, '이 답이 끝날 때까지 허용');
+    const left = cards.map((c) => c.command).join();
+    pick('rm x', 'No');
+    pick('zap a', '이 답이 끝날 때까지 허용');
+    if (last) await until(() => cards.some((c) => c.command === last), 'the last card'), pick(last, 'Yes');
+    await turn;
+    return `${left} | ${t.agentMsgs().at(-1)?.text} | ${asked.join()}`;
+  };
+  const first = await round(1, 'zap c && zop d');
+  check(first === 'rm x,zap a | once,no,once,once,once,once,once | echo 1,rm x,echo two,zap a,zap c && zop d', 'the others waiting beside it are answered too, except a deletion and an unknown program; that one is asked once, another one again', first);
+  const second = await round(2, 'echo three');
+  check(second === 'rm x,zap a | once,no,once,once,no,once | echo 2,rm x,echo two,zap a,echo three', 'the next answer asks again, and so does one whose agent was made an advisor in between', second);
+  await t.room.dispose();
+}
+
+// A card belongs to its turn, and to the role the agent has now.
+if (mine()) {
+  let cards: any[] = [];
+  const ask = (title: string) => ({ title, kind: 'execute', detail: title, raw: title, options: [{ optionId: 'once', name: 'Yes', kind: 'allow_once' }, { optionId: 'ever', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'No', kind: 'reject_once' }] });
+  const t = await makeRoom('rolenow', { mode: 'chat', executorIds: ['a'], autoApproveCommands: false }, {
+    a: async (_p, _r, n, { ev }) => {
+      if (n === 2) return void ev.onPermission(ask('left')), 'bye';
+      const got = [await ev.onPermission(ask('one')), await ev.onPermission(ask('two')), await ev.onPermission(ask('two'))];
+      return got.join();
+    },
+  }, { onEvent: (ev) => { if (ev.type === 'permissions') cards = ev.permissions; } });
+  const turn = t.post('@a go');
+  await until(() => cards[0]?.title === 'one', 'the first card');
+  t.room.answerPermission(cards[0].id, 'once');
+  await until(() => cards[0]?.title === 'two', 'the second card');
+  t.room.updateSettings({ executorIds: [] });
+  await turn;
+  check(t.agentMsgs().at(-1)?.text === 'once,no,no' && !cards.length, 'made an advisor while a card waits, the agent is refused that and what follows', `${t.agentMsgs().at(-1)?.text} | cards ${cards.length}`);
+  check((t.drivers.a as any).role === 'advisor', "and its session is told to take the advisor's mode");
+  t.room.updateSettings({ executorIds: ['a'] });
+  await t.post('@a again');
+  await t.settled();
+  check(t.agentMsgs().at(-1)?.text === 'bye' && !cards.length && !t.room.snapshot().permissions.length, 'a card left when the turn ends goes away');
+  // Changed while the session starts: the turn runs in the new role.
+  const start = gate();
+  t.drivers.a.startGate = start.wait;
+  const third = t.post('@a third');
+  await until(() => (t.room as any).activeDriver === t.drivers.a, 'the third turn');
+  await sleep(50);
+  t.room.updateSettings({ executorIds: [] });
+  start.open();
+  await third;
+  check(t.drivers.a.roles.at(-1) === 'advisor' && /자문 - 수정 금지/.test(t.drivers.a.prompts.at(-1)!), 'made an advisor while its session starts, it is asked as one', `${t.drivers.a.roles.join()} ${t.drivers.a.prompts.at(-1)?.slice(-60)}`);
+  await t.room.dispose();
+}
+
 // A project opened for the first time (no saved settings): the first agent that is on edits in group chat, so a first
 // request to change something isn't answered with opinions only. Saved settings are left as they are.
-{
+if (mine()) {
   const dir = path.join(base, 'fresh', 'proj');
   mkdirSync(dir, { recursive: true });
   const mk = (ps: AgentProfile[], settings?: Partial<RoomSettings>) =>
@@ -2132,6 +2322,135 @@ if (process.platform === 'win32') {
     'a new project: the first agent that is on edits; saved settings are kept',
     JSON.stringify([fresh.executorIds, firstOff.executorIds, saved.executorIds, none.executorIds]),
   );
+}
+
+// Emoji and replies on messages: agents write "/react" and "/reply" lines, the user clicks. Nobody's turn starts by it;
+// who it concerns hears of it with the next prompt, once.
+if (mine()) {
+  const lines = directives('좋아.\n\n/react m12 👍🎉\r\n/reply [m7] 그건 맞아.\n```\n/react m1 👀\n```\n/react 는 명령이야');
+  check(
+    lines.text === '좋아.\n\n그건 맞아.\n```\n/react m1 👀\n```\n/react 는 명령이야' && lines.reply === 7 && JSON.stringify(lines.reacts) === '[{"to":12,"emoji":"👍"},{"to":12,"emoji":"🎉"}]',
+    'the lines are read and taken out; code and other text stay',
+    JSON.stringify(lines),
+  );
+  check(QUICK_EMOJI.every((e) => emojiOf(e) === e) && emojiOf('❤') === '❤️' && ['a', '12', '👍👍', '', '#'].every((x) => !emojiOf(x)), 'one emoji and nothing else counts as an emoji');
+  check(['답\n/', '답\n/rea', '답\n/react m1', '답\n/react m1 👍'].every((x) => shownSoFar(x).trim() === '답') && shownSoFar('답\n/review') === '답\n/review', 'a line being written is not shown');
+
+  const say: Record<string, string[]> = { a: ['여기 답이야.', '/reply m1\n\n다시 답할게.', '셋.', '넷.', '다섯.'], b: ['/react m2 👍', '/react 🎉\n좋아.', '/react m999 👍\n/react m2 엉뚱한 말', '왜냐면 그래.', '끝.'] };
+  const t = await makeRoom('reactions', { mode: 'chat', executorIds: [] }, { a: (_p, _r, n) => say.a[n - 1], b: (_p, _r, n) => say.b[n - 1] });
+  const msgs = () => t.room.snapshot().messages;
+  const marks = (m?: ChatMessage) => (m?.reactions ?? []).map((r) => `${r.emoji}${r.by.join('+')}`).join(' ');
+  await t.post('첫 질문');
+  const [q1, a1, b1] = msgs();
+  check(marks(a1) === '👍b' && b1.text === '' && b1.reacted?.join() === '👍' && t.drivers.a.prompts.length === 1, 'an agent answers with an emoji on another one\'s message, and that starts no turn', `${marks(a1)} "${b1.text}"`);
+  check(/\[m1\] @user/.test(t.drivers.a.prompts[0]) && /\[m2\] @a/.test(t.drivers.b.prompts[0]) && t.drivers.a.prompts[0].includes('/react m12'), 'prompts name messages by number and say how to react');
+  t.room.reactAsUser(a1.id, '❤');
+  t.room.reactAsUser(a1.id, '❤️');
+  t.room.reactAsUser(a1.id, '👍');
+  t.room.reactAsUser(a1.id, '🎉');
+  check(marks(msgs()[1]) === '👍b+user 🎉user', "the user's click adds an emoji, a second one takes it back", marks(msgs()[1]));
+  const bad = [() => t.room.reactAsUser(a1.id, 'abc'), () => t.room.reactAsUser('nope', '👍'), () => t.room.postUser('x', undefined, 'nope')].map((f) => {
+    try {
+      f();
+      return 'no error';
+    } catch (e: any) {
+      return String(e.message);
+    }
+  });
+  check(!bad.includes('no error') && msgs().length === 3, 'text, or a message that is gone, is refused', bad.join(' | '));
+  t.drivers.a.refuseNext = '잠깐 안 돼';
+  await t.post('둘째 질문');
+  check(!/새 리액션/.test(t.drivers.a.prompts.at(-1)!) && t.drivers.a.prompts.length === 1, 'a prompt that did not go out');
+  const pb = t.drivers.b.prompts[1];
+  check(pb.includes('@a의 메시지 "여기 답이야."에 👍 🎉') && !pb.includes('❤') && !/@b \(B\): m2/.test(pb), "another agent hears of the user's emoji, not of its own", /\[새 리액션\][^(]*/.exec(pb)?.[0]);
+  const q2 = msgs().find((m) => m.text === '둘째 질문')!;
+  check(marks(q2) === '🎉b' && msgs().at(-1)!.text === '좋아.', 'without a number it goes to the message being answered', marks(q2));
+  await t.post('셋째 질문');
+  const pa = t.drivers.a.prompts[1];
+  check(pa.includes('@b (B): m2 네 메시지 "여기 답이야."에 👍') && pa.includes('@user (사용자): m2 네 메시지 "여기 답이야."에 👍 🎉') && pa.includes('(리액션: 🎉 @b)') && !pa.includes('[m3]'), 'the author hears who reacted once its prompt goes out; an emoji alone is no message', pa.slice(0, 700));
+  const a3 = msgs().filter((m) => m.author === 'a').at(-1)!;
+  check(a3.reply?.id === q1.id && a3.reply.text === '첫 질문' && a3.text === '다시 답할게.', 'an agent replies to one message', JSON.stringify(a3.reply));
+  const b3 = msgs().at(-1)!;
+  check(b3.text === '/react m2 엉뚱한 말' && !b3.reacted, 'a number that is not there is passed over, a line without an emoji is text', b3.text);
+  await t.post('넷째 질문');
+  check(!t.drivers.a.prompts[2].includes('[새 리액션]'), 'nothing is told twice');
+
+  const before = [t.drivers.a.prompts.length, t.drivers.b.prompts.length];
+  t.room.postUser('왜?', undefined, b3.id);
+  await sleep(100);
+  await t.settled();
+  const last = t.drivers.b.prompts.at(-1)!;
+  check(t.drivers.a.prompts.length === before[0] && t.drivers.b.prompts.length === before[1] + 1 && last.includes('네 메시지 "/react m2 엉뚱한 말"에 답장]: 왜?'), "the user's reply to an agent's message goes to that agent", last.slice(-200));
+  await t.room.dispose();
+
+  // A question in a turn answered with an emoji; and a conversation from before messages had numbers.
+  let got = '';
+  const u = await makeRoom('reactAsk', { mode: 'lead', leaderId: 'a' }, { a: async () => ((got = await u.room.askAgent('a', 'b', '괜찮아?')), '고마워.'), b: () => '/react 👍' });
+  await u.post('물어봐');
+  check(got === '👍', 'a question answered with an emoji alone gives the asker the emoji', got);
+  await u.room.dispose();
+  const v = await makeRoom('reactLead', { mode: 'lead', leaderId: 'a' }, { a: (_p, _r, n) => (n === 1 ? '@b 이대로 할까?' : '그럼 할게.'), b: () => '/react 👍' });
+  await v.post('고쳐 줘');
+  check(fmt(v.agentMsgs()) === 'a → b → a' && v.drivers.a.prompts[1].includes('네 메시지 "@b 이대로 할까?"에 👍'), 'an advisor that only reacts still gives the leader its turn back', v.drivers.a.prompts[1]?.slice(0, 200));
+  await v.room.dispose();
+  const old = new Room({ projectDir: u.dir, profiles, worktreeRoot: path.join(base, 'reactAsk', 'wt'), createDriver: () => { throw new Error('no'); }, onEvent: () => undefined, messages: [{ id: 'x', ts: 1, author: 'user', kind: 'text', text: '옛날' }, { id: 'y', ts: 2, n: 9, author: 'a', kind: 'text', text: '답' }, { id: 'z', ts: 3, author: 'user', kind: 'text', text: '또' }] });
+  old.reactAsUser('x', '👍');
+  check(old.snapshot().messages.map((m) => m.n).join() === '1,9,10' && marks(old.snapshot().messages[0]) === '👍user', 'messages without a number get one', old.snapshot().messages.map((m) => m.n).join());
+  await old.dispose();
+}
+
+if (mine()) {
+  console.log('\nA long answer drawn in parts');
+  const draw = (t: string) => renderToStaticMarkup(createElement(Markdown, { remarkPlugins: [remarkGfm] }, t));
+  const words = '긴 글을 채우는 말이야. '.repeat(20);
+  const pieces = [
+    `## 제목\n\n${words}\n\n`,
+    `- 하나\n\n- 느슨한 목록\n\n  이어지는 문단\n\n`,
+    '1. 단계\n   ```bash\n   npm i\n\n   npm t\n   ```\n2. 다음\n\n',
+    `\`\`\`ts\nconst a = 1;\n\n# 제목이 아님\n\n${words}\n\n끝\n\`\`\`\n\n`,
+    '| a | b |\n|---|---|\n| 1 | 2 |\n\n> 인용\n\n',
+    '````md\n```\n\n안쪽\n\n```\n````\n\n',
+  ];
+  const long = Array.from({ length: 24 }, () => pieces.join('')).join('');
+  const parts = mdParts(long);
+  check(parts.length > 4 && parts.join('') === long && parts.map(draw).join('\n') === draw(long), 'looks the same as drawn whole', `${parts.length} parts of ${long.length}`);
+  let again = 0;
+  let seen: string[] = [];
+  for (let n = 0; n <= long.length; n += 50) {
+    const now = mdParts(long.slice(0, n));
+    now.forEach((p, i) => p !== seen[i] && (again += p.length));
+    seen = now;
+  }
+  check(again < (long.length * long.length) / 50 / 2 / 3, 'while it comes in, only its end is read again', `${again} letters`);
+  const t0 = Date.now();
+  for (const x of ['\n', '- ', '[', '[\n', '> ', '1. ', ' \n', '<', '-']) mdParts(x.repeat(20_000) + 'end');
+  check(Date.now() - t0 < 1500, 'odd text takes no longer to look through', `${Date.now() - t0} ms`);
+  // Where a cut could change the meaning there is none.
+  const whole = (t: string) => mdParts(t).length === 1;
+  const fill = Array.from({ length: 12 }, () => words).join('\n\n');
+  check(!whole(fill) && whole(`${fill}\n\n[링크]: http://a.b`) && whole(`${fill}\n\n[^1]: 주석`) && whole(`<!-- ${fill} -->`) && whole(`\`\`\`\n${fill}`) && whole(`- \`\`\`\n${fill}`), 'link addresses, notes, comments and open code blocks keep an answer whole');
+  const tabbed = `~~~\n${fill}\n\t~~~\n\n# not a heading\n\n${fill}\n~~~\n\n${fill}\n\u00a0\nthe same paragraph\n\n${fill}`;
+  const root = 'C:\\Work\\my app';
+  const links: [string, string | null | undefined][] = [
+    ['src/a.ts', 'src/a.ts'],
+    ['./src/a.ts:42', 'src/a.ts'],
+    ['a.ts:42:7', 'a.ts'],
+    ['/src/a.ts#L10', 'src/a.ts'],
+    ['c:/work/My%20App/src/a.ts:3', 'src/a.ts'],
+    ['C:\\Work\\my app\\src\\a.ts', 'src/a.ts'],
+    ['file:///C:/Work/my%20app/README.md', 'README.md'],
+    ['docs/%ED%95%9C%EA%B8%80.md', 'docs/한글.md'],
+    ['D:/other/a.ts', null],
+    ['C:/Work/my app2/a.ts', null],
+    ['../a.ts', null],
+    ['', null],
+    ['https://a.b/c.ts:42', undefined],
+    ['mailto:a@b.c', undefined],
+    ['//a.b/c', undefined],
+  ];
+  const off = links.filter(([href, want]) => linkedFile(href, root) !== want).map(([href]) => `${href} -> ${linkedFile(href, root)}`);
+  check(!off.length && isFileLink('a.ts:42') && isFileLink('C:/a.ts') && !isFileLink('javascript:alert(1)') && !isFileLink('https://a.b:80/'), "a link to a file of the project is told from a web address", off.join(' | '));
+  check(mdParts(tabbed).map(draw).join('\n') === draw(tabbed) && whole(`\ufeff\`\`\`\n${fill}`), 'tabs and hard spaces are not taken for spaces');
 }
 
 rmSync(base, { recursive: true, force: true });

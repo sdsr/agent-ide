@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { MenuButton } from './Menu';
 import { call } from './api';
 import { createEditor, type EditorHandle } from './codemirror';
 import { EmptyState } from './Mascot';
@@ -32,9 +33,10 @@ export function FileEditor({ rel }: { rel: string | null }) {
   const savedText = useRef('');
   const dataRef = useRef<FileData | null>(null);
   dataRef.current = data;
-  // Opening another file (even A → B → A) or starting a newer operation invalidates late replies.
-  const request = useRef(0);
-  const writing = useRef(false);
+  // Counts up whenever what is being read is no longer wanted: another file, a newer read, a save. An answer that comes
+  // after that would put one file's text into another's editor, or old text over new.
+  const turn = useRef(0);
+  const savingRef = useRef(false);
 
   const setDirty = (v: boolean) => {
     editorGuard.dirty = v;
@@ -44,10 +46,11 @@ export function FileEditor({ rel }: { rel: string | null }) {
   const editable = !!data && !data.binary && !data.truncated && !data.legacy;
 
   const load = async (path: string) => {
-    const id = ++request.current;
+    const mine = ++turn.current;
     try {
       const r = await call<FileData>('fs.read', { rel: path });
-      if (id !== request.current) return;
+      if (mine !== turn.current) return;
+      turn.current++;
       savedText.current = r.text;
       setData(r);
       setLoadErr(null);
@@ -55,60 +58,67 @@ export function FileEditor({ rel }: { rel: string | null }) {
       setChangedOnDisk(false);
       setLoadId((n) => n + 1);
     } catch (e: any) {
-      if (id !== request.current) return;
-      setData(null);
+      if (mine !== turn.current) return;
+      // Reading it again failed: what is in the editor stays.
+      if (dataRef.current) return toast(e?.message ?? String(e));
       setLoadErr(e?.message ?? String(e));
     }
   };
 
-  useLayoutEffect(() => {
-    dataRef.current = null;
+  useEffect(() => {
     setData(null);
+    dataRef.current = null;
     setLoadErr(null);
-    setChangedOnDisk(false);
-    writing.current = false;
-    setSaving(false);
     setDirty(false);
+    setChangedOnDisk(false);
     if (rel) void load(rel);
     return () => {
-      ++request.current;
+      turn.current++;
       editorGuard.dirty = false;
     };
   }, [rel]);
 
-  const save = async (force = false) => {
-    const d = dataRef.current;
-    const editor = ed.current;
-    if (!rel || !d || !editor || (writing.current && !force)) return;
-    const id = ++request.current;
-    const text = editor.getText();
-    writing.current = true;
+  const save = async () => {
+    // One at a time: two at once could reach the disk in the wrong order.
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
-      const r = await call<{ mtimeMs: number; size: number }>('fs.write', { rel, text, baseMtime: force ? undefined : d.mtimeMs, eol: d.eol, bom: d.bom });
-      if (id !== request.current) return;
-      savedText.current = text;
-      setData({ ...d, mtimeMs: r.mtimeMs, size: r.size, text });
-      const moreEdits = editor.getText() !== text;
-      setDirty(moreEdits);
-      setChangedOnDisk(false);
-      toast(moreEdits ? '저장했어요. 그 뒤에 입력한 내용은 아직 저장되지 않았어요.' : '저장했어요', 'info');
-    } catch (e: any) {
-      if (id !== request.current) return;
-      if (e?.code === 'CONFLICT') {
-        const ow = await confirm({
-          title: '디스크의 파일이 바뀌었어요',
-          body: `${e.message}\n내 편집으로 덮어쓸까요? 취소하면 편집 내용은 그대로 남아요.`,
-          ok: '덮어쓰기',
-          danger: true,
-        });
-        if (ow && id === request.current) return save(true);
-      } else toast(e?.message ?? String(e));
-    } finally {
-      if (id === request.current) {
-        writing.current = false;
-        setSaving(false);
+      for (let force = false; ; force = true) {
+        const h = ed.current;
+        const d = dataRef.current;
+        if (!rel || !d || !h) return;
+        const text = h.getText();
+        const mine = ++turn.current;
+        try {
+          const r = await call<{ mtimeMs: number; size: number }>('fs.write', { rel, text, baseMtime: force ? undefined : d.mtimeMs, eol: d.eol, bom: d.bom });
+          toast('저장했어요', 'info');
+          // Another file is open by now.
+          if (mine !== turn.current || ed.current !== h) return;
+          turn.current++;
+          savedText.current = text;
+          setData({ ...d, mtimeMs: r.mtimeMs, size: r.size, text });
+          // Typing went on while it was being written: that part is not saved yet.
+          setDirty(h.getText() !== text);
+          setChangedOnDisk(false);
+          return;
+        } catch (e: any) {
+          if (e?.code !== 'CONFLICT') {
+            toast(e?.message ?? String(e));
+            return;
+          }
+          const ow = await confirm({
+            title: '디스크의 파일이 바뀌었어요',
+            body: `${e.message}\n내 편집으로 덮어쓸까요? 취소하면 편집 내용은 그대로 남아요.`,
+            ok: '덮어쓰기',
+            danger: true,
+          });
+          if (!ow || ed.current !== h) return;
+        }
       }
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   };
   const saveRef = useRef(save);
@@ -134,13 +144,13 @@ export function FileEditor({ rel }: { rel: string | null }) {
   const taskSig = state.room?.tasks.map((t) => t.status).join(',');
   const fsVersion = useFsVersion(); // files put back from a checkpoint, renamed, created
   useEffect(() => {
-    const d = dataRef.current;
-    if (!rel || !d || writing.current) return;
-    const id = ++request.current;
+    if (!rel || !dataRef.current) return;
+    const mine = turn.current;
+    let live = true;
     call<FileData>('fs.read', { rel })
       .then((r) => {
-        if (id !== request.current) return;
-        if (Math.abs(r.mtimeMs - d.mtimeMs) <= 1) return;
+        const d = dataRef.current;
+        if (!live || mine !== turn.current || !d || Math.abs(r.mtimeMs - d.mtimeMs) <= 1) return;
         if (editorGuard.dirty) {
           setChangedOnDisk(true);
           return;
@@ -153,12 +163,15 @@ export function FileEditor({ rel }: { rel: string | null }) {
         setDirty(false);
       })
       .catch(() => undefined);
+    return () => {
+      live = false;
+    };
   }, [state.room?.activeAgentId, taskSig, fsVersion]);
 
   if (!rel)
     return (
       <EmptyState pose="look" size={104}>
-        왼쪽 파일 트리에서 파일을 고르세요.
+        왼쪽 「파일」을 펼쳐서 고르거나 Ctrl+P로 찾아 주세요.
         <br />
         여기에서 바로 읽고 고칠 수 있어요.
       </EmptyState>
@@ -199,41 +212,36 @@ export function FileEditor({ rel }: { rel: string | null }) {
     <div className="file-editor">
       <div className="tab-tools">
         <b className="file-name" title={rel}>
-          {dirty && <span className="dirty-dot" title="저장 안 됨">●</span>}
           {rel}
         </b>
+        {dirty && <span className="dirty-dot" title="저장 안 됨" />}
         {editable && (
           <button className="btn small primary" disabled={!dirty || saving} onClick={() => save()} title="Ctrl+S">
             저장
           </button>
         )}
-        {editable && (
-          <button className="btn small" disabled={saving} onClick={revert} title="디스크에서 다시 읽기">
-            ↻
-          </button>
-        )}
-        <button className="btn small ghost" onClick={rename}>
-          이름
-        </button>
-        <button className="btn small ghost danger" onClick={remove}>
-          삭제
-        </button>
-        <button
-          className="btn small ghost"
-          onClick={async () => {
-            const opened = await act<boolean>('fs.openInCode', { rel });
-            if (opened === false) toast('VS Code(code 명령)를 못 찾아서 탐색기로 열었어요', 'info');
-          }}
-        >
-          VS Code
-        </button>
-        <button className="btn small ghost" onClick={() => act('fs.reveal', { rel })}>
-          탐색기
-        </button>
+        <MenuButton
+          title="파일 메뉴"
+          items={[
+            editable && { label: '디스크에서 다시 읽기', icon: 'refresh', disabled: saving, onClick: () => void revert() },
+            {
+              label: 'VS Code로 열기',
+              icon: 'external',
+              onClick: async () => {
+                const opened = await act<boolean>('fs.openInCode', { rel });
+                if (opened === false) toast('VS Code(code 명령)를 못 찾아서 탐색기로 열었어요', 'info');
+              },
+            },
+            { label: '탐색기에서 보기', icon: 'folder', onClick: () => void act('fs.reveal', { rel }) },
+            'line',
+            { label: '이름 바꾸기 / 옮기기', icon: 'pencil', onClick: () => void rename() },
+            { label: '휴지통으로', icon: 'trash', danger: true, onClick: () => void remove() },
+          ]}
+        />
       </div>
       {changedOnDisk && (
         <div className="note warn-note">
-          이 파일이 디스크에서 바뀌었어요 (에이전트가 고쳤을 수 있어요). 저장하면 덮어쓸지 물어볼게요. 디스크 내용을 보려면 ↻.
+          이 파일이 디스크에서 바뀌었어요 (에이전트가 고쳤을 수 있어요). 저장하면 덮어쓸지 물어볼게요. 디스크 내용을 보려면 ⋯ 메뉴의 「디스크에서 다시 읽기」를 눌러 주세요.
         </div>
       )}
       {loadErr ? (

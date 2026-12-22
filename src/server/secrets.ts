@@ -27,6 +27,8 @@ function ps(script: string, input: string): Promise<string> {
 
 export class SecretStore {
   private cache = new Map<string, string>();
+  /** The last save asked for; the next one waits for it. */
+  private saving: Promise<void> = Promise.resolve();
   /** `onBroken` hears where an unreadable file was moved, so the next save can't wipe the other keys in it. */
   constructor(
     private file: string,
@@ -39,20 +41,28 @@ export class SecretStore {
     return r.value ?? {};
   }
 
+  /** The values read or saved in this run, for the log to leave out. */
+  known(): string[] {
+    return [...this.cache.values()];
+  }
+
   names(): string[] {
     return Object.keys(this.load());
   }
 
-  async set(name: string, value: string): Promise<void> {
-    const all = this.load();
-    if (!value) {
-      delete all[name];
-      this.cache.delete(name);
-    } else {
-      all[name] = await ps(PS_PROTECT, Buffer.from(value, 'utf8').toString('base64'));
-      this.cache.set(name, value);
-    }
-    writeFileAtomic(this.file, JSON.stringify(all, null, 2));
+  /** Saves one key (empty deletes it). One at a time, in the order asked: each reads the file, so none undoes another. */
+  set(name: string, value: string): Promise<void> {
+    const run = this.saving.then(async () => {
+      const blob = value ? await ps(PS_PROTECT, Buffer.from(value, 'utf8').toString('base64')) : undefined;
+      const all = this.load();
+      if (blob) all[name] = blob;
+      else delete all[name];
+      writeFileAtomic(this.file, JSON.stringify(all, null, 2));
+      if (value) this.cache.set(name, value);
+      else this.cache.delete(name);
+    });
+    this.saving = run.catch(() => undefined);
+    return run;
   }
 
   async get(name: string): Promise<string | undefined> {
@@ -61,7 +71,8 @@ export class SecretStore {
     if (!blob) return undefined;
     const b64 = await ps(PS_UNPROTECT, blob);
     const value = Buffer.from(b64, 'base64').toString('utf8');
-    this.cache.set(name, value);
+    // Changed or deleted while it was read: the old value must not be what later calls use.
+    if (this.load()[name] === blob) this.cache.set(name, value);
     return value;
   }
 }

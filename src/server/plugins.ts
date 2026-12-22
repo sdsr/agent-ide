@@ -1,19 +1,19 @@
 // Plugins: declarative folders that add instructions, chat commands, agent presets and MCP servers.
-// No plugin code runs inside AgentIDE. An MCP server is a program the agent starts, so project plugins
+// No plugin code runs inside Ai-De. An MCP server is a program the agent starts, so project plugins
 // (which arrive with a cloned repo) stay off until the user turns them on.
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, readlinkSync, statSync, type Dirent } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import path from 'node:path';
 import { leaves } from '../core/paths';
 import { expandVars, nodeRuntime, which } from '../core/proc';
 import type { AgentProfile, McpServerSpec } from '../core/types';
 
-export const MANIFEST = 'agentide-plugin.json';
+export const MANIFEST = 'ai-de-plugin.json';
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const CMD_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_COMMANDS = new Set(['task']);
-/** MCP server names AgentIDE uses itself (ask_agent). */
-const RESERVED_SERVERS = new Set(['agentide']);
+/** MCP server names Ai-De uses itself (ask_agent). */
+const RESERVED_SERVERS = new Set(['ai-de']);
 
 export interface PluginCommand {
   name: string;
@@ -71,6 +71,20 @@ export interface PluginInfo {
   instructions?: string;
 }
 
+const isWords = (v: unknown) => v === undefined || (Array.isArray(v) && v.every((x) => typeof x === 'string'));
+const isTable = (v: unknown) => v === undefined || (!!v && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every((x) => typeof x === 'string'));
+const isWord = (v: unknown) => v === undefined || typeof v === 'string';
+
+function isServer(s: any): s is McpServerSpec {
+  if (!s || typeof s !== 'object' || typeof s.name !== 'string' || !s.name.trim()) return false;
+  return (!!s.command || !!s.url) && isWord(s.command) && isWord(s.url) && isWords(s.args) && isTable(s.env) && isTable(s.headers);
+}
+
+function isAgent(a: any): a is Partial<AgentProfile> {
+  if (!a || typeof a !== 'object' || typeof a.id !== 'string') return false;
+  return ['name', 'color', 'driver', 'command', 'model', 'apiFormat', 'baseUrl', 'apiKeyRef', 'effort', 'note', 'instructions'].every((k) => isWord(a[k])) && isWords(a.args) && isTable(a.env) && isTable(a.modes);
+}
+
 function readManifest(dir: string): { manifest?: PluginManifest; instructions: string; error?: string } {
   const file = path.join(dir, MANIFEST);
   let m: PluginManifest;
@@ -81,6 +95,8 @@ function readManifest(dir: string): { manifest?: PluginManifest; instructions: s
   }
   const problems: string[] = [];
   if (!m || typeof m !== 'object') return { instructions: '', error: '매니페스트가 객체가 아니에요' };
+  // The window shows these as they are, and something else than text there would take it down.
+  const word = (v: unknown) => (typeof v === 'string' ? v : undefined);
   if (typeof m.id !== 'string' || !ID_RE.test(m.id)) problems.push('id는 영어 소문자, 숫자, -, _ 로 48자 이내여야 해요');
   const commands: PluginCommand[] = [];
   for (const c of Array.isArray(m.commands) ? m.commands : []) {
@@ -96,7 +112,7 @@ function readManifest(dir: string): { manifest?: PluginManifest; instructions: s
   }
   const servers: McpServerSpec[] = [];
   for (const s of Array.isArray(m.mcpServers) ? m.mcpServers : []) {
-    if (!s || typeof s.name !== 'string' || !s.name.trim() || (typeof s.command !== 'string' && typeof s.url !== 'string')) {
+    if (!isServer(s)) {
       problems.push(`잘못된 MCP 서버: ${JSON.stringify(s)?.slice(0, 80)}`);
       continue;
     }
@@ -119,8 +135,13 @@ function readManifest(dir: string): { manifest?: PluginManifest; instructions: s
       }
     }
   }
+  const agents: Partial<AgentProfile>[] = [];
+  for (const a of Array.isArray(m.agents) ? m.agents : []) {
+    if (!isAgent(a)) problems.push(`잘못된 에이전트: ${JSON.stringify(a)?.slice(0, 80)}`);
+    else agents.push(a);
+  }
   return {
-    manifest: { ...m, commands, mcpServers: servers, agents: Array.isArray(m.agents) ? m.agents : [] },
+    manifest: { ...m, id: word(m.id)!, name: word(m.name)!, version: word(m.version), description: word(m.description), commands, mcpServers: servers, agents },
     instructions: instructions.trim(),
     error: problems.length ? problems.join(' / ') : undefined,
   };
@@ -156,7 +177,7 @@ export function loadPlugins(opts: {
   const isEnabled = (key: string, scope: PluginScope) => opts.enabledMap[key] ?? scope === 'global';
   const list = scan(opts.globalDir, 'global', 'global:', isEnabled);
   if (opts.projectDir && opts.projectHash) {
-    for (const p of scan(path.join(opts.projectDir, '.agentide', 'plugins'), 'project', `project:${opts.projectHash}:`, isEnabled)) {
+    for (const p of scan(path.join(opts.projectDir, '.ai-de', 'plugins'), 'project', `project:${opts.projectHash}:`, isEnabled)) {
       // The project's files can change under it (a pull, a branch switch): what was turned on is what runs, or nothing.
       if (p.manifest) p.fingerprint = pluginFingerprint(p.dir);
       if (p.enabled && (!p.fingerprint || opts.approvals?.[p.key] !== p.fingerprint)) {
@@ -173,7 +194,8 @@ export function loadPlugins(opts: {
 const FINGERPRINT_MAX_ENTRIES = 20000;
 
 /**
- * What a plugin folder holds: every file's path and contents, links by where they point; past 4 MB a file (or past
+ * What a plugin folder holds: every file's path and contents, and for a link where it points and what is there (the
+ * program a plugin starts may be a link to a file elsewhere in the project); past 4 MB a file (or past
  * 64 MB in all) by its size and time, which a pull or checkout that rewrites it changes. Packages it installed count
  * too (they are code it runs). Only git's own folder is left out. Turning a project plugin on approves this; any change
  * to it turns it off again. Undefined: too many entries to check.
@@ -183,7 +205,28 @@ export function pluginFingerprint(dir: string): string | undefined {
   let entriesSeen = 0;
   let budget = 64 * 1024 * 1024;
   let tooMany = false;
+  // Folders read already, by their real path: a link back to one adds nothing (and could go round forever).
+  const done = new Set<string>();
+  const hashFile = (full: string): void => {
+    try {
+      const st = statSync(full);
+      if (st.size <= 4 * 1024 * 1024 && st.size <= budget) {
+        budget -= st.size;
+        h.update(readFileSync(full));
+      } else h.update(`size:${st.size}:${st.mtimeMs}`);
+    } catch {
+      h.update('unreadable');
+    }
+    h.update('\0');
+  };
   const walk = (d: string, rel: string): void => {
+    try {
+      const real = realpathSync.native(d).toLowerCase();
+      if (done.has(real)) return;
+      done.add(real);
+    } catch {
+      /* readdir below says so */
+    }
     let entries: Dirent[];
     try {
       entries = readdirSync(d, { withFileTypes: true });
@@ -207,20 +250,19 @@ export function pluginFingerprint(dir: string): string | undefined {
           /* unreadable link */
         }
         h.update(`link:${r}:${to}\0`);
+        let dir: boolean | undefined;
+        try {
+          dir = statSync(full).isDirectory();
+        } catch {
+          /* leads nowhere */
+        }
+        if (dir === false) hashFile(full);
+        else if (dir && e.name.toLowerCase() !== '.git') walk(full, r);
       } else if (e.isDirectory()) {
         if (e.name.toLowerCase() !== '.git') walk(full, r);
       } else if (e.isFile()) {
         h.update(`file:${r}\0`);
-        try {
-          const st = statSync(full);
-          if (st.size <= 4 * 1024 * 1024 && st.size <= budget) {
-            budget -= st.size;
-            h.update(readFileSync(full));
-          } else h.update(`size:${st.size}:${st.mtimeMs}`);
-        } catch {
-          h.update('unreadable');
-        }
-        h.update('\0');
+        hashFile(full);
       }
     }
   };

@@ -1,22 +1,34 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { call } from './api';
 import { Mascot } from './Mascot';
-import { useApp } from './util';
+import { useApp, useModalKeys } from './util';
 
 export function UpdatePanel({ onClose }: { onClose: () => void }) {
-  const { state, act } = useApp();
+  const { state, act, confirm, toast } = useApp();
   const u = state.update;
-  const [restarting, setRestarting] = useState(false);
+  const [asked, setRestarting] = useState(false);
+  // An error after that: the new version couldn't be started, and this one goes on.
+  const restarting = asked && !u?.error;
 
   const apply = async () => {
-    const r = await act<{ restarting: boolean }>('update.apply');
-    if (r?.restarting) setRestarting(true);
+    for (let stopCommands = false; ; stopCommands = true) {
+      try {
+        const r = await call<{ restarting: boolean }>('update.apply', { stopCommands });
+        return void (r?.restarting && setRestarting(true));
+      } catch (e: any) {
+        if (e?.code !== 'COMMANDS') return toast(e?.message ?? String(e));
+        if (!(await confirm({ title: '돌고 있는 명령', body: e.message, ok: '멈추고 업데이트', danger: true }))) return;
+      }
+    }
   };
 
   const busy = !!u?.checking || !!u?.applying || restarting;
   const canApply = !!u?.supported && ((u?.behind ?? 0) > 0 || !!u?.unfinished) && !u?.dirty && !u?.ahead && !busy;
 
+  const back = useRef<HTMLDivElement>(null);
+  useModalKeys(back);
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && !busy && onClose()}>
+    <div ref={back} className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && !busy && onClose()}>
       <div className="modal">
         <div className="about-head">
           <Mascot pose="star" size={64} />

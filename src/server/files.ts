@@ -1,5 +1,5 @@
 // State files (config, projects, conversations, secrets): whole-or-nothing writes, and broken files kept aside.
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
@@ -11,11 +11,18 @@ export function writeFileAtomic(file: string, text: string): void {
   const tmp = `${file}.${process.pid}.tmp`;
   const fd = openSync(tmp, 'w');
   try {
-    writeSync(fd, text, null, 'utf8');
+    writeFileSync(fd, text, 'utf8');
     fsyncSync(fd);
-  } finally {
+  } catch (e) {
     closeSync(fd);
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* left; the next save writes it again */
+    }
+    throw e;
   }
+  closeSync(fd);
   for (let i = 0; ; i++) {
     try {
       renameSync(tmp, file);

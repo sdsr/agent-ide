@@ -1,7 +1,7 @@
 // In-app updates, two ways:
 // - git: the app folder is a clone of the repository. Update = fast-forward pull → `npm ci` when dependencies
 //   changed → build → restart (done by the server entry).
-// - release: the app was installed from AgentIDE-Setup.exe (app/RELEASE.json). Update = download the newest
+// - release: the app was installed from Ai-De-Setup.exe (app/RELEASE.json). Update = download the newest
 //   GitHub release's setup exe → the server entry runs it with /update and exits; the installer swaps the files
 //   and starts the new version.
 import { execFile } from 'node:child_process';
@@ -12,7 +12,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { rm, rmdir } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
-import { programPath } from '../core/proc';
+import { endAt, programPath } from '../core/proc';
 
 export interface ReleaseInfo {
   version: string;
@@ -23,9 +23,9 @@ export interface ReleaseInfo {
 
 export type ApplyResult = { kind: 'none' } | { kind: 'restart' } | { kind: 'installer'; file: string };
 
-const SETUP_RE = /^AgentIDE-Setup-.*\.exe$/i;
+const SETUP_RE = /^Ai-De-Setup-.*\.exe$/i;
 /** Where release mode downloads setup files. Only the updater writes here. */
-const downloadRoot = () => path.join(os.tmpdir(), 'agentide-update');
+const downloadRoot = () => path.join(os.tmpdir(), 'ai-de-update');
 
 /**
  * The SHA256 a release gives for its setup file: GitHub's own digest of the asset, or the "SHA256: `…`" line the release
@@ -104,10 +104,12 @@ function gitEnv(): NodeJS.ProcessEnv {
 
 function exec(file: string, args: string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv = process.env): Promise<RunResult> {
   return new Promise((resolve) => {
-    execFile(programPath(file), args, { cwd, env, windowsHide: true, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err: any, stdout, stderr) => {
+    const child = execFile(programPath(file), args, { cwd, env, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' }, (err: any, stdout, stderr) => {
+      clearTimeout(limit);
       const out = `${stdout ?? ''}${stderr ?? ''}`.trim() || String(err?.message ?? '');
       resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, out });
     });
+    const limit = endAt(child, timeoutMs);
   });
 }
 
@@ -116,7 +118,7 @@ const firstLines = (s: string, n = 6) => s.split(/\r?\n/).filter(Boolean).slice(
 export class Updater {
   info: UpdateInfo = { mode: 'none', supported: false, checking: false, applying: false, behind: 0, ahead: 0, dirty: false, commits: [], log: [] };
   readonly release?: ReleaseInfo;
-  private latestAsset?: { name: string; url?: string; sha256?: string };
+  private latestAsset?: { name: string; url?: string; sha256?: string; size?: number };
 
   constructor(
     private appRoot: string,
@@ -135,7 +137,7 @@ export class Updater {
 
   /** Git mode: kept in .git (not the work tree) from a successful pull until the build after it succeeds. */
   private get pendingFile(): string {
-    return path.join(this.appRoot, '.git', 'agentide-update-pending.json');
+    return path.join(this.appRoot, '.git', 'ai-de-update-pending.json');
   }
 
   private readPending(): { install: boolean } | undefined {
@@ -157,6 +159,7 @@ export class Updater {
   }
 
   private say(line: string): void {
+    console.log(`업데이트: ${line}`);
     this.set({ log: [...this.info.log, line].slice(-200) });
   }
 
@@ -241,7 +244,7 @@ export class Updater {
       let tag = '';
       let title = '';
       let notes = '';
-      let asset: { name: string; url?: string; sha256?: string } | undefined;
+      let asset: typeof this.latestAsset;
       // gh first (its keyring login also reads a private repo); without gh, or logged out, the public API.
       const gh = await exec('gh', ['release', 'view', '--repo', rel.repo, '--json', 'tagName,name,body,assets'], this.appRoot, 60000, gitEnv());
       if (gh.code === 0) {
@@ -250,11 +253,11 @@ export class Updater {
         title = j.name ?? '';
         notes = j.body ?? '';
         const a = (j.assets ?? []).find((x: any) => SETUP_RE.test(x.name));
-        if (a) asset = { name: a.name, sha256: releaseSha256(a, notes) };
+        if (a) asset = { name: a.name, sha256: releaseSha256(a, notes), size: a.size };
       } else if (/release not found/i.test(gh.out)) {
         tag = '';
       } else {
-        const r = await fetch(`https://api.github.com/repos/${rel.repo}/releases/latest`, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'AgentIDE-updater' } }).catch(() => null);
+        const r = await fetch(`https://api.github.com/repos/${rel.repo}/releases/latest`, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'Ai-De-updater' } }).catch(() => null);
         if (!r?.ok) {
           const noGh = /ENOENT|not recognized/i.test(gh.out);
           throw new Error(
@@ -268,7 +271,7 @@ export class Updater {
         title = j.name ?? '';
         notes = j.body ?? '';
         const a = (j.assets ?? []).find((x: any) => SETUP_RE.test(x.name));
-        if (a) asset = { name: a.name, url: a.browser_download_url, sha256: releaseSha256(a, notes) };
+        if (a) asset = { name: a.name, url: a.browser_download_url, sha256: releaseSha256(a, notes), size: a.size };
       }
       const newer = !!tag && compareVersions(tag, rel.version) > 0;
       this.latestAsset = asset;
@@ -281,7 +284,7 @@ export class Updater {
         ahead: 0,
         dirty: false,
         commits: newer ? [title || tag, ...notes.split(/\r?\n/).filter((l) => l.trim())].slice(0, 30) : [],
-        error: newer && !asset ? `새 버전 ${tag}에 설치 파일(AgentIDE-Setup-*.exe)이 없어요.` : undefined,
+        error: newer && !asset ? `새 버전 ${tag}에 설치 파일(Ai-De-Setup-*.exe)이 없어요.` : undefined,
         checkedAt: Date.now(),
       });
     } catch (e: any) {
@@ -297,12 +300,12 @@ export class Updater {
     const tag = this.info.latest!;
     const dir = path.join(downloadRoot(), tag.replace(/[^\w.-]/g, '_'));
     mkdirSync(dir, { recursive: true });
-    this.say(`${tag} 설치 파일을 내려받는 중… (200MB 안팎이라 몇 분 걸릴 수 있어요)`);
-    const gh = await exec('gh', ['release', 'download', tag, '--repo', rel.repo, '--pattern', 'AgentIDE-Setup-*.exe', '--dir', dir, '--clobber'], this.appRoot, 30 * 60000, gitEnv());
+    this.say(`${tag} 설치 파일을 내려받는 중… (${Math.round((this.latestAsset?.size || 130e6) / 1e6)}MB쯤이라 몇 분 걸릴 수 있어요)`);
+    const gh = await exec('gh', ['release', 'download', tag, '--repo', rel.repo, '--pattern', 'Ai-De-Setup-*.exe', '--dir', dir, '--clobber'], this.appRoot, 30 * 60000, gitEnv());
     if (gh.code !== 0) {
       const url = this.latestAsset?.url;
       if (!url) throw new Error(`내려받기 실패 (gh release download):\n${firstLines(gh.out)}`);
-      const r = await fetch(url, { headers: { 'user-agent': 'AgentIDE-updater' } });
+      const r = await fetch(url, { headers: { 'user-agent': 'Ai-De-updater' } });
       if (!r.ok || !r.body) throw new Error(`내려받기 실패: HTTP ${r.status}`);
       await pipeline(Readable.fromWeb(r.body as any), createWriteStream(path.join(dir, this.latestAsset!.name)));
     }
@@ -319,9 +322,25 @@ export class Updater {
     return full;
   }
 
-  /** Brings the app up to date. `beforeInstall` lets the caller stop agent processes that hold files in node_modules. */
-  async apply(beforeInstall: () => Promise<void>): Promise<ApplyResult> {
-    if (this.info.applying) throw new Error('이미 업데이트 중이에요');
+  /**
+   * Brings the app up to date. `beforeInstall` lets the caller stop agent processes that hold files in node_modules.
+   * `stillFree` throws when work began meanwhile that the install, the build or the restart would cut off (git mode; the
+   * caller asks by itself before it starts a downloaded installer).
+   */
+  async apply(beforeInstall: () => Promise<void>, stillFree: () => void | Promise<void>): Promise<ApplyResult> {
+    if (this.info.applying || this.starting) throw new Error('이미 업데이트 중이에요');
+    this.starting = true;
+    try {
+      return await this.applyNow(beforeInstall, stillFree);
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  /** Asked to update, still checking what there is: a second click would download it twice. */
+  private starting = false;
+
+  private async applyNow(beforeInstall: () => Promise<void>, stillFree: () => void | Promise<void>): Promise<ApplyResult> {
     await this.check();
     if (this.info.mode === 'release') {
       if (this.info.error) throw new Error(this.info.error);
@@ -338,12 +357,12 @@ export class Updater {
         this.set({ applying: false });
       }
     }
-    return (await this.applyGit(beforeInstall)) ? { kind: 'restart' } : { kind: 'none' };
+    return (await this.applyGit(beforeInstall, stillFree)) ? { kind: 'restart' } : { kind: 'none' };
   }
 
   // ---------------------------------------------------------------- git mode
 
-  private async applyGit(beforeInstall: () => Promise<void>): Promise<boolean> {
+  private async applyGit(beforeInstall: () => Promise<void>, stillFree: () => void | Promise<void>): Promise<boolean> {
     const i = this.info;
     if (!i.supported) throw new Error(i.reason ?? '자동 업데이트를 쓸 수 없어요');
     if (i.error) throw new Error(i.error);
@@ -367,6 +386,8 @@ export class Updater {
         writeFileSync(this.pendingFile, JSON.stringify({ install }), 'utf8');
       }
 
+      // Pulling took a while. Held back here, the new code waits in the folder (pendingFile) and nothing else changed.
+      await stillFree();
       if (install) {
         this.say('의존성이 바뀌어서 다시 설치하는 중… (npm ci, 1~2분)');
         await beforeInstall();
@@ -380,15 +401,18 @@ export class Updater {
       this.say('빌드하는 중…');
       const b = await exec(process.execPath, ['scripts/build.mjs'], this.appRoot, 300000);
       if (b.code !== 0) throw new Error(`빌드 실패:\n${firstLines(b.out, 12)}`);
+      // Before pendingFile goes: held back here, applying again builds once more and restarts.
+      await stillFree();
       try {
         unlinkSync(this.pendingFile);
       } catch {
         /* none */
       }
+      this.set({ unfinished: false });
       this.say('다시 시작하는 중…');
       return true;
     } catch (e: any) {
-      this.set({ error: String(e?.message ?? e) });
+      this.set({ error: String(e?.message ?? e), unfinished: !!this.readPending() });
       throw e;
     } finally {
       this.set({ applying: false });

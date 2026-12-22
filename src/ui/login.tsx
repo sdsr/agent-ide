@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import type { LoginMethod } from '../core/acp-driver';
 
-/** The login the agents we ship recommend, by the id they list it under: Claude Code's subscription, agy's Google login. */
-const RECOMMENDED = ['claude-ai-login', 'oauth-personal'];
+/** The account login of each agent the app connects, by the id it lists it under: Claude Code's, agy's and Codex's. */
+const RECOMMENDED = ['claude-ai-login', 'oauth-personal', 'chat-gpt'];
 
 /**
  * The one method shown as the login button, and the rest (behind 다른 방법). The agent's own methods come at run time, so

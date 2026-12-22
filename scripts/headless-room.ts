@@ -9,7 +9,7 @@ import { Room } from '../src/core/room';
 import type { AgentProfile, ChatMessage } from '../src/core/types';
 
 const mode = (process.argv[2] ?? 'lead') as 'lead' | 'chat';
-const dir = path.join(os.tmpdir(), 'agentide-headless');
+const dir = path.join(os.tmpdir(), 'ai-de-headless');
 mkdirSync(dir, { recursive: true });
 
 const cheap: Record<string, string> = { claude: 'haiku', gemini: 'gemini-4-neon-low' };

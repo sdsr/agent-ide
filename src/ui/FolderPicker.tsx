@@ -3,9 +3,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FolderListing, Place } from '../server/folders';
 import { call } from './api';
-import { useApp, useEscClose, type FolderPickOpts } from './util';
+import { Icon, type IconName } from './icons';
+import { useApp, useModalKeys, type FolderPickOpts } from './util';
 
-const ICON: Record<Place['kind'], string> = { home: '🏠', desktop: '🖥', documents: '📄', downloads: '⬇', recent: '🕘', drive: '💽' };
+const ICON: Record<Place['kind'], IconName> = { home: 'home', desktop: 'monitor', documents: 'file', downloads: 'download', recent: 'clock', drive: 'drive' };
 
 function join(dir: string, name: string): string {
   return dir.endsWith('\\') ? dir + name : `${dir}\\${name}`;
@@ -46,7 +47,7 @@ export function FolderPicker({ o, done }: { o: FolderPickOpts; done: (dir: strin
   // Esc closes the picker wherever the focus is (a clicked folder button is gone after the list changes), unless a
   // window opened over it (the new-folder name) is the one on top.
   const back = useRef<HTMLDivElement>(null);
-  useEscClose(back, () => done(null));
+  useModalKeys(back, () => done(null));
 
   const newFolder = async () => {
     if (!list) return;
@@ -77,8 +78,8 @@ export function FolderPicker({ o, done }: { o: FolderPickOpts; done: (dir: strin
         <h2>{o.title}</h2>
         {o.hint && <p className="dialog-body">{o.hint}</p>}
         <div className="fp-bar">
-          <button className="btn small" disabled={!list?.parent || loading} onClick={() => list?.parent && void go(list.parent)} title="위 폴더로">
-            ↑
+          <button className="btn small" disabled={!list?.parent || loading} onClick={() => list?.parent && void go(list.parent)} title="위 폴더로" aria-label="위 폴더로">
+            <Icon name="send" />
           </button>
           <input
             ref={input}
@@ -101,7 +102,7 @@ export function FolderPicker({ o, done }: { o: FolderPickOpts; done: (dir: strin
                 <div className="fp-group">{g.label}</div>
                 {g.items.map((p) => (
                   <button key={p.kind + p.path} className={`fp-item ${here === p.path.toLowerCase() ? 'on' : ''}`} title={p.path} onClick={() => void go(p.path)}>
-                    <span className="fp-icon">{ICON[p.kind]}</span>
+                    <Icon name={ICON[p.kind]} />
                     <span className="fp-name">{p.name}</span>
                   </button>
                 ))}
@@ -113,7 +114,7 @@ export function FolderPicker({ o, done }: { o: FolderPickOpts; done: (dir: strin
             {list && list.folders.length === 0 && !loading && <div className="hint fp-empty">안에 폴더가 없어요</div>}
             {list?.folders.map((f) => (
               <button key={f} className="fp-item" onClick={() => void go(join(list.dir, f))} title={join(list.dir, f)}>
-                <span className="fp-icon">📁</span>
+                <Icon name="folder" />
                 <span className="fp-name">{f}</span>
               </button>
             ))}
@@ -121,7 +122,7 @@ export function FolderPicker({ o, done }: { o: FolderPickOpts; done: (dir: strin
         </div>
         <div className="modal-foot">
           <button className="btn" disabled={!list || loading} onClick={() => void newFolder()}>
-            ＋ 새 폴더
+            새 폴더
           </button>
           <span className="hint fp-here">{list ? `고를 폴더: ${list.dir}` : ''}</span>
           <div className="spacer" />

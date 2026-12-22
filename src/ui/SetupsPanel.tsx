@@ -2,8 +2,10 @@
 // commands, the preview page — applied with one click, or whenever the project opens.
 import { useEffect, useRef, useState } from 'react';
 import type { RoomMode, StartSetup } from '../core/types';
+import { Icon } from './icons';
 import { call } from './api';
-import { useApp, useEscClose } from './util';
+import { useUnsaved } from './unsaved';
+import { LoadFailed, useApp, useModalKeys } from './util';
 
 const MODE_LABEL: Record<RoomMode, string> = { chat: '그룹 채팅', lead: '리더 + 자문', parallel: '병렬 개발' };
 const TAB_LABEL: Record<string, string> = { '': '그대로', diff: '변경', tasks: '작업', file: '파일', preview: '미리보기', term: '터미널', logs: '로그' };
@@ -24,10 +26,15 @@ function summary(s: StartSetup, names: Map<string, string>): string {
     .join(' · ');
 }
 
-function Editor({ draft, shells, onSave, onCancel }: { draft: StartSetup; shells: Shell[]; onSave: (s: StartSetup) => void; onCancel: () => void }) {
+function Editor({ draft, shells, onSave, onCancel, onChanged }: { draft: StartSetup; shells: Shell[]; onSave: (s: StartSetup) => void; onCancel: () => void; onChanged: (changed: boolean) => void }) {
   const { state } = useApp();
   const profiles = state.config?.profiles ?? [];
   const [s, setS] = useState<StartSetup>(draft);
+  const changed = JSON.stringify(s) !== JSON.stringify(draft);
+  useUnsaved('시작 구성', changed);
+  useEffect(() => {
+    onChanged(changed);
+  }, [changed]);
   const st = s.settings ?? {};
   const setSt = (patch: Partial<NonNullable<StartSetup['settings']>>) => setS({ ...s, settings: { ...st, ...patch } });
   const agents = s.agents ?? [];
@@ -35,7 +42,7 @@ function Editor({ draft, shells, onSave, onCancel }: { draft: StartSetup; shells
   // Saved with the setup (from the room as it was) but not edited here: shown, so applying holds no surprise.
   const more = [
     st.leaderId ? `리더 ${name(st.leaderId)}` : '',
-    st.executorIds ? `실행 에이전트 ${st.executorIds.map(name).join(', ') || '없음'}` : '',
+    st.executorIds ? `수정 가능 ${st.executorIds.map(name).join(', ') || '없음'}` : '',
     st.reviewerId ? `리뷰어 ${name(st.reviewerId)}` : '',
     st.maxConcurrentTasks !== undefined ? `동시 작업 ${st.maxConcurrentTasks}개` : '',
     st.maxHops !== undefined ? `에이전트끼리 최대 ${st.maxHops}턴` : '',
@@ -77,10 +84,10 @@ function Editor({ draft, shells, onSave, onCancel }: { draft: StartSetup; shells
             ))}
           </select>
           <label className="chk">
-            <input type="checkbox" checked={!!st.autoApproveEdits} onChange={(e) => setSt({ autoApproveEdits: e.target.checked })} /> 편집 자동 승인
+            <input type="checkbox" checked={!!st.autoApproveEdits} onChange={(e) => setSt({ autoApproveEdits: e.target.checked })} /> 파일 수정 자동 승인
           </label>
           <label className="chk">
-            <input type="checkbox" checked={!!st.autoApproveCommands} onChange={(e) => setSt({ autoApproveCommands: e.target.checked })} /> 명령 자동 승인
+            <input type="checkbox" checked={!!st.autoApproveCommands} onChange={(e) => setSt({ autoApproveCommands: e.target.checked })} /> 명령 실행 자동 승인
           </label>
           <label className="chk">
             <input type="checkbox" checked={!!st.autoReview} onChange={(e) => setSt({ autoReview: e.target.checked })} /> 자동 리뷰
@@ -112,14 +119,14 @@ function Editor({ draft, shells, onSave, onCancel }: { draft: StartSetup; shells
               value={t.command}
               onChange={(e) => setS({ ...s, terminals: s.terminals.map((x, j) => (j === i ? { ...x, command: e.target.value } : x)) })}
             />
-            <button className="icon-btn" title="빼기" onClick={() => setS({ ...s, terminals: s.terminals.filter((_, j) => j !== i) })}>
-              ✕
+            <button className="icon-btn" title="빼기" aria-label="빼기" onClick={() => setS({ ...s, terminals: s.terminals.filter((_, j) => j !== i) })}>
+              <Icon name="close" />
             </button>
           </div>
         ))}
         {s.terminals.length < 6 && (
           <button className="btn small ghost" style={{ marginTop: 4, alignSelf: 'flex-start' }} onClick={() => setS({ ...s, terminals: [...s.terminals, { shell: shells[0]?.id ?? 'powershell', command: '' }] })}>
-            ＋ 터미널
+            터미널 더하기
           </button>
         )}
       </div>
@@ -140,6 +147,7 @@ function Editor({ draft, shells, onSave, onCancel }: { draft: StartSetup; shells
         </label>
       </div>
       <div className="modal-foot">
+        <div className="spacer" />
         <button className="btn ghost" onClick={onCancel}>
           취소
         </button>
@@ -159,9 +167,18 @@ export function SetupsPanel({ onClose }: { onClose: () => void }) {
   const [editing, setEditing] = useState<StartSetup | null>(null);
   const room = state.room!;
   const busy = !!room.activeAgentId || room.queue.length > 0 || room.tasks.some((t) => t.status === 'running' || t.status === 'queued' || !!t.stage);
-  useEscClose(back, () => (editing ? setEditing(null) : onClose()));
+  const changed = useRef(false);
+  const escape = async () => {
+    if (!editing) return onClose();
+    if (!changed.current || (await confirm({ title: '저장 안 한 시작 구성', body: '바꾼 내용을 저장하지 않고 돌아갈까요?', ok: '버리기', danger: true }))) setEditing(null);
+  };
+  useModalKeys(back, () => void escape());
 
-  const load = () => act<{ list: StartSetup[]; autoId?: string }>('setups.list').then((d) => d && setData(d));
+  const [failed, setFailed] = useState(false);
+  const load = () => {
+    setFailed(false);
+    return act<{ list: StartSetup[]; autoId?: string }>('setups.list').then((d) => (d ? setData(d) : setFailed(true)));
+  };
   useEffect(() => {
     void load();
     void call<{ shells: Shell[] }>('pty.info')
@@ -174,7 +191,7 @@ export function SetupsPanel({ onClose }: { onClose: () => void }) {
   const fromNow = async (): Promise<StartSetup> => {
     const info = await call<{ terms: { info: { shell: string; cwd: string; alive: boolean; taskId?: string; command?: string } }[] }>('pty.info').catch(() => ({ terms: [] }));
     const st = room.settings;
-    const url = localStorage.getItem(`agentide.preview:${room.projectDir}`) ?? '';
+    const url = localStorage.getItem(`ai-de.preview:${room.projectDir}`) ?? '';
     return {
       id: '',
       name: '',
@@ -230,13 +247,15 @@ export function SetupsPanel({ onClose }: { onClose: () => void }) {
       <div className="modal wide setups">
         <h2>시작 구성</h2>
         <div className="hint" style={{ marginBottom: 10 }}>
-          이 프로젝트를 시작할 때의 상태를 저장해 두고 한 번에 되돌려요: 켤 에이전트, 대화방 모드와 승인, 터미널과 그 안에서 돌릴 명령(개발 서버 등), 미리보기 주소. 「열 때 자동」을 켜 둔 구성은 이 프로젝트를 열 때마다 적용돼요.
+          에이전트, 대화 방식과 승인, 터미널 명령, 미리보기 주소를 저장해 두고 한 번에 되돌려요. 「열 때 자동」을 켜면 프로젝트를 열 때마다 적용돼요.
         </div>
         {editing ? (
-          <Editor draft={editing} shells={shells} onSave={save} onCancel={() => setEditing(null)} />
+          <Editor draft={editing} shells={shells} onSave={save} onCancel={() => setEditing(null)} onChanged={(v) => (changed.current = v)} />
         ) : (
           <>
-            {!data ? (
+            {failed ? (
+              <LoadFailed again={() => void load()} />
+            ) : !data ? (
               <div className="hint">불러오는 중…</div>
             ) : data.list.length === 0 ? (
               <div className="note">저장한 시작 구성이 없어요. 지금 상태(켜진 에이전트, 모드, 열린 터미널, 미리보기 주소)로 하나 만들어 보세요.</div>
@@ -266,11 +285,12 @@ export function SetupsPanel({ onClose }: { onClose: () => void }) {
               ))
             )}
             <div className="modal-foot">
+              <div className="spacer" />
               <button className="btn ghost" onClick={onClose}>
                 닫기
               </button>
               <button className="btn primary" onClick={async () => setEditing(await fromNow())}>
-                ＋ 지금 상태로 새로 만들기
+                지금 상태로 새로 만들기
               </button>
             </div>
           </>

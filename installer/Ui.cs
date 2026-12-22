@@ -191,7 +191,10 @@ static class Ui
         }
     }
 
-    /// <summary>A small window that says what is happening, with a moving bar while it works.</summary>
+    /// <summary>
+    /// A small window that says what is happening, with a moving bar while it works. Alt+F4 doesn't close it: the work
+    /// behind it would be cut off halfway. EndProgress does.
+    /// </summary>
     public static Form Progress(string text, out Label status)
     {
         Form f = NewForm(Common.AppName);
@@ -224,11 +227,21 @@ static class Ui
             bar.Left = x;
         };
         f.Shown += delegate { tick.Start(); };
+        f.FormClosing += delegate (object o, FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing && f.Tag == null) e.Cancel = true;
+        };
         f.FormClosed += delegate { tick.Stop(); tick.Dispose(); };
 
         f.Controls.Add(l);
         f.Controls.Add(track);
         status = l;
         return f;
+    }
+
+    public static void EndProgress(Form f)
+    {
+        f.Tag = "done";
+        f.Close();
     }
 }

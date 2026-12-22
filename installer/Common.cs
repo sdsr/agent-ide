@@ -1,4 +1,4 @@
-// Shared helpers for the AgentIDE launcher and installer. C# 5 (the csc.exe that ships with Windows).
+// Shared helpers for the Ai-De launcher and installer. C# 5 (the csc.exe that ships with Windows).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -9,11 +9,10 @@ static class Common
 {
     /// <summary>The name people see: window titles, shortcuts, the installed-apps entry.</summary>
     public const string AppName = "Ai-De";
-    /// <summary>The name in paths and keys (install folder, uninstall key). Kept as is so updates find earlier installs.</summary>
-    public const string AppId = "AgentIDE";
-
-    /// <summary>Names earlier versions gave their shortcuts (AgentIDE.lnk, then "Agent 아이-데.lnk"). An update renames those to AppName.</summary>
-    public static readonly string[] OldNames = { AppId, "Agent 아이-데" };
+    /// <summary>The name in paths and keys (install folder, uninstall key).</summary>
+    public const string AppId = "Ai-De";
+    /// <summary>AppId up to 0.6.4. Setup replaces an install under this name.</summary>
+    public const string OldAppId = "AgentIDE";
 
     public static bool Has(string[] args, string flag)
     {
@@ -62,7 +61,27 @@ static class Common
         return sb.ToString();
     }
 
-    /// <summary>Stops AgentIDE servers that run from this install (they hold files open). Returns how many were stopped.</summary>
+    /// <summary>In the data folder while a server runs; one that is still there at the next start means it crashed (src/server/lastrun.ts).</summary>
+    public const string RunningMark = @"logs\running.json";
+
+    /// <summary>
+    /// The file the server with this process id keeps in its data folder (RunningMark, or server.json once it answers);
+    /// null when there is none. Where the data folder may be: findDataDir in src/server/index.ts.
+    /// </summary>
+    public static string NoteOf(int pid, string name)
+    {
+        string set = Environment.GetEnvironmentVariable("AI_DE_DATA_DIR");
+        string roaming = Environment.GetEnvironmentVariable("APPDATA") ?? "";
+        foreach (string dir in string.IsNullOrEmpty(set) ? new string[] { Path.Combine(roaming, "Ai-De"), Path.Combine(roaming, "agent-ide") } : new string[] { set })
+        {
+            string file = Path.Combine(dir, name);
+            try { if (File.Exists(file) && File.ReadAllText(file).StartsWith("{\"pid\":" + pid + ",", StringComparison.Ordinal)) return file; }
+            catch { /* being written */ }
+        }
+        return null;
+    }
+
+    /// <summary>Stops Ai-De servers that run from this install (they hold files open). Returns how many were stopped.</summary>
     public static int StopNodeIn(string installDir)
     {
         string node = Path.GetFullPath(Path.Combine(installDir, "runtime", "node.exe"));
@@ -74,9 +93,12 @@ static class Common
                 string file = p.MainModule.FileName;
                 if (!string.Equals(Path.GetFullPath(file), node, StringComparison.OrdinalIgnoreCase)) continue;
                 // taskkill /T also ends the agent processes the server started.
+                int id = p.Id;
                 Process k = Process.Start(new ProcessStartInfo("taskkill.exe", "/PID " + p.Id + " /T /F") { CreateNoWindow = true, UseShellExecute = false });
                 k.WaitForExit(15000);
-                p.WaitForExit(15000);
+                // Ended on purpose: the next start must not take it for a crash.
+                string mark = p.WaitForExit(15000) ? NoteOf(id, RunningMark) : null;
+                if (mark != null) try { File.Delete(mark); } catch { }
                 n++;
             }
             catch { /* another user's process, or already gone */ }
@@ -96,17 +118,20 @@ static class Common
     }
 
     /// <summary>The app's own window, in the install's window\ folder.</summary>
-    public const string WindowExe = "AgentIDE.Window.exe";
+    public const string WindowExe = "Ai-De.Window.exe";
 
     /// <summary>App windows that run from this install. Matched by path, never by name alone: another install may be open.</summary>
     static List<Process> WindowsIn(string installDir)
     {
-        string exe = Path.GetFullPath(Path.Combine(installDir, "window", WindowExe));
         List<Process> found = new List<Process>();
-        foreach (Process p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(WindowExe)))
+        foreach (string name in new string[] { WindowExe, OldAppId + ".Window.exe" })
         {
-            try { if (string.Equals(Path.GetFullPath(p.MainModule.FileName), exe, StringComparison.OrdinalIgnoreCase)) found.Add(p); }
-            catch { /* another user's process, or already gone */ }
+            string exe = Path.GetFullPath(Path.Combine(installDir, "window", name));
+            foreach (Process p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(name)))
+            {
+                try { if (string.Equals(Path.GetFullPath(p.MainModule.FileName), exe, StringComparison.OrdinalIgnoreCase)) found.Add(p); }
+                catch { /* another user's process, or already gone */ }
+            }
         }
         return found;
     }

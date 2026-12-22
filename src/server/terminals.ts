@@ -1,4 +1,4 @@
-// Interactive terminals for the right panel: a shell in a Windows pseudo console, run by AgentIDE.Pty.exe (installer/
+// Interactive terminals for the right panel: a shell in a Windows pseudo console, run by Ai-De.Pty.exe (installer/
 // Pty.cs). An installed copy ships the exe in app\bin; a dev checkout builds it with the csc.exe that comes with Windows.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -28,6 +28,8 @@ export interface TermInfo {
 
 interface Term {
   info: TermInfo;
+  /** Waits for the host to say how many programs run in it. */
+  counted?: (n: number) => void;
   proc: ChildProcessWithoutNullStreams;
   decoder: StringDecoder;
   /** Output kept for a window that (re)connects: the last SCROLLBACK characters. */
@@ -60,6 +62,8 @@ const PROMPT_END = /[>$#%]$/;
 
 const SCROLLBACK = 256 * 1024;
 const MAX_TERMS = 8;
+/** Letters sent to a shell at a time. */
+const INPUT_PART = 64 * 1024;
 
 export class Terminals {
   private terms = new Map<string, Term>();
@@ -90,14 +94,14 @@ export class Terminals {
     const root = getAppRoot();
     if (!root || process.platform !== 'win32') return undefined;
     // An installed copy has it in app\bin (app\ is swapped on every update; window\ only when the window changed).
-    const installed = path.join(root, 'bin', 'AgentIDE.Pty.exe');
+    const installed = path.join(root, 'bin', 'Ai-De.Pty.exe');
     if (existsSync(installed)) return installed;
     const src = path.join(root, 'installer', 'Pty.cs');
     const csc = path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
     if (!existsSync(src) || !existsSync(csc)) return undefined;
     const hash = createHash('sha256').update(readFileSync(src)).digest('hex').slice(0, 12);
     const dir = path.join(this.dataDir, 'bin');
-    const exe = path.join(dir, `AgentIDE.Pty-${hash}.exe`);
+    const exe = path.join(dir, `Ai-De.Pty-${hash}.exe`);
     if (existsSync(exe)) return exe;
     mkdirSync(dir, { recursive: true });
     const r = await run(csc, ['/nologo', '/codepage:65001', '/target:exe', '/optimize+', `/out:${exe}`, src], root, 120000);
@@ -134,7 +138,12 @@ export class Terminals {
     if (t.typeLater) t.typeMax = setTimeout(() => this.typeNow(t), TYPE_MAX);
     proc.stdout.on('data', (d: Buffer) => this.out(t, t.decoder.write(d)));
     let err = '';
-    proc.stderr.on('data', (d: Buffer) => (err += d.toString('utf8')));
+    proc.stderr.on('data', (d: Buffer) => {
+      err = (err + d.toString('utf8')).replace(/^programs (\d+)\r?\n/gm, (_, n) => {
+        t.counted?.(Number(n));
+        return '';
+      });
+    });
     proc.stdin.on('error', () => undefined);
     proc.on('error', (e) => this.out(t, `\r\n[터미널을 시작하지 못했어요: ${e.message}]\r\n`));
     proc.on('close', (code) => {
@@ -150,6 +159,25 @@ export class Terminals {
     });
     this.emitList();
     return info;
+  }
+
+  /** The open terminals where a command is running, as opposed to a shell waiting at its prompt. */
+  async running(): Promise<TermInfo[]> {
+    const open = [...this.terms.values()].filter((t) => t.info.alive);
+    const busy = await Promise.all(open.map((t) => this.programs(t).then((n) => n === undefined || n > (t.info.shell === 'bash' ? 2 : 1))));
+    return open.filter((_, i) => busy[i]).map((t) => t.info);
+  }
+
+  /** How many programs run in a terminal, its shell included (Git Bash is two). Undefined without an answer. */
+  private programs(t: Term): Promise<number | undefined> {
+    return new Promise((resolve) => {
+      const late = setTimeout(() => resolve(undefined), 2000);
+      t.counted = (n) => {
+        clearTimeout(late);
+        resolve(n);
+      };
+      t.proc.stdin.write(frame(2, Buffer.alloc(0)));
+    });
   }
 
   private out(t: Term, s: string): void {
@@ -197,7 +225,14 @@ export class Terminals {
   input(id: string, data: string): void {
     const t = this.terms.get(id);
     if (!t?.info.alive || !data) return;
-    t.proc.stdin.write(frame(0, Buffer.from(data, 'utf8')));
+    // In parts: the terminal host takes a part over 1MB for a broken pipe and ends, shell and all.
+    for (let at = 0; at < data.length; ) {
+      let end = Math.min(at + INPUT_PART, data.length);
+      // Never between the two halves of an emoji.
+      if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1])) end--;
+      t.proc.stdin.write(frame(0, Buffer.from(data.slice(at, end), 'utf8')));
+      at = end;
+    }
   }
 
   resize(id: string, cols: number, rows: number): void {

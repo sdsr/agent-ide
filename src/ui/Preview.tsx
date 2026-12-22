@@ -1,6 +1,7 @@
 // A web page the agents are building, served by a dev server on this computer, shown beside the chat.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState } from './Mascot';
+import { Icon } from './icons';
 import { useApp } from './util';
 
 /**
@@ -28,13 +29,13 @@ const URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|[a-z0-9-]+\.localhost)(?::\
 export function Preview({ hidden }: { hidden: boolean }) {
   const { state, act } = useApp();
   const room = state.room!;
-  const key = `agentide.preview:${room.projectDir}`;
+  const key = `ai-de.preview:${room.projectDir}`;
   const [input, setInput] = useState(() => localStorage.getItem(key) ?? '');
   const [url, setUrl] = useState<string | undefined>(() => previewUrl(localStorage.getItem(key) ?? '').url);
   const [error, setError] = useState<string | undefined>();
   const [reach, setReach] = useState<'ok' | 'down' | undefined>();
   const [nonce, setNonce] = useState(0);
-  const [autoReload, setAutoReload] = useState(() => localStorage.getItem('agentide.preview.auto') !== '0');
+  const [autoReload, setAutoReload] = useState(() => localStorage.getItem('ai-de.preview.auto') !== '0');
   const frame = useRef<HTMLIFrameElement>(null);
 
   // A start setup set the address for this project.
@@ -50,12 +51,13 @@ export function Preview({ hidden }: { hidden: boolean }) {
       setNonce((n) => n + 1);
       probe(v, Date.now() + 30000);
     };
-    window.addEventListener('agentide-preview', on);
-    return () => window.removeEventListener('agentide-preview', on);
+    window.addEventListener('ai-de-preview', on);
+    return () => window.removeEventListener('ai-de-preview', on);
   }, [room.projectDir]);
 
   // Addresses the agents mentioned lately (a dev server they started), newest first.
   const seen = useMemo(() => {
+    if (hidden) return [];
     const out: string[] = [];
     for (const m of [...room.messages].reverse().slice(0, 60)) {
       const texts = [m.text, ...(m.tools ?? []).map((t) => `${t.title} ${t.brief ?? ''}`)];
@@ -67,7 +69,7 @@ export function Preview({ hidden }: { hidden: boolean }) {
       if (out.length >= 5) break;
     }
     return out.slice(0, 5);
-  }, [room.messages]);
+  }, [hidden || room.messages]);
 
   // Only the latest probe answers; one that waits for a dev server asks again every 2 s until `until`.
   const probeSeq = useRef(0);
@@ -101,16 +103,21 @@ export function Preview({ hidden }: { hidden: boolean }) {
     probe(r.url);
   };
   useEffect(() => {
-    const until = Number(sessionStorage.getItem(`agentide.preview.wait:${room.projectDir}`)) || 0;
+    const until = Number(sessionStorage.getItem(`ai-de.preview.wait:${room.projectDir}`)) || 0;
     if (url) probe(url, until);
   }, []);
 
   // A finished turn may have changed the page: load it again.
+  // Behind another tab it waits until it is looked at: loading it runs the user's whole page.
   const lastActive = useRef(room.activeAgentId);
+  const stale = useRef(false);
   useEffect(() => {
-    if (lastActive.current && !room.activeAgentId && autoReload && url) setNonce((n) => n + 1);
+    if (lastActive.current && !room.activeAgentId) stale.current = true;
     lastActive.current = room.activeAgentId;
-  }, [room.activeAgentId]);
+    if (hidden || !stale.current) return;
+    stale.current = false;
+    if (autoReload && url) setNonce((n) => n + 1);
+  }, [room.activeAgentId, hidden]);
 
   return (
     <div className="preview" style={hidden ? { display: 'none' } : undefined}>
@@ -125,11 +132,11 @@ export function Preview({ hidden }: { hidden: boolean }) {
         <button className="btn small" type="submit">
           열기
         </button>
-        <button className="icon-btn" type="button" title="새로고침" disabled={!url} onClick={() => url && (setNonce((n) => n + 1), probe(url))}>
-          ↻
+        <button className="icon-btn" type="button" title="새로고침" aria-label="새로고침" disabled={!url} onClick={() => url && (setNonce((n) => n + 1), probe(url))}>
+          <Icon name="refresh" />
         </button>
-        <button className="icon-btn" type="button" title="기본 브라우저에서 열기" disabled={!url} onClick={() => url && window.open(url, '_blank', 'noopener')}>
-          ↗
+        <button className="icon-btn" type="button" title="기본 브라우저에서 열기" aria-label="기본 브라우저에서 열기" disabled={!url} onClick={() => url && window.open(url, '_blank', 'noopener')}>
+          <Icon name="external" />
         </button>
       </form>
       <div className="preview-opts">
@@ -139,7 +146,7 @@ export function Preview({ hidden }: { hidden: boolean }) {
             checked={autoReload}
             onChange={(e) => {
               setAutoReload(e.target.checked);
-              localStorage.setItem('agentide.preview.auto', e.target.checked ? '1' : '0');
+              localStorage.setItem('ai-de.preview.auto', e.target.checked ? '1' : '0');
             }}
           />
           답이 끝나면 새로고침

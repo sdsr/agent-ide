@@ -22,9 +22,9 @@ function check(ok: boolean, what: string, detail = ''): void {
   if (!ok) failures++;
 }
 
-function make(mode: string, role: Role = 'leader', mcp?: any[], env?: Record<string, string>) {
+function make(mode: string, role: Role = 'leader', mcp?: any[], env?: Record<string, string>, more: Partial<AgentProfile> = {}) {
   const logs: string[] = [];
-  const profile: AgentProfile = { ...DEFAULT_PROFILES.find((p) => p.id === 'claude')!, id: 'f', name: 'Fake', command: '$node', args: [FAKE, mode], model: '', env };
+  const profile: AgentProfile = { ...DEFAULT_PROFILES.find((p) => p.id === 'claude')!, id: 'f', name: 'Fake', command: '$node', args: [FAKE, mode], model: '', env, ...more };
   const d = new AcpDriver(profile, root, (l) => logs.push(l), mcp && (() => mcp));
   let text = '';
   const ev: DriverEvents = { onText: (c) => (text += c), onTool: () => undefined, onPermission: async () => null };
@@ -78,6 +78,16 @@ function make(mode: string, role: Role = 'leader', mcp?: any[], env?: Record<str
   check(v.text().includes('prompt 1 received'), 'the same process then opens a session and answers', v.text());
   await v.d.dispose();
 
+  // Grok Build lists its saved login as a method to choose before a session; the app does, without asking.
+  const s = make('savedlogin');
+  await s.d.prompt('hi', s.ev);
+  check(s.text().includes('prompt 1 received'), 'a saved login the agent lists is chosen by itself', s.text());
+  await s.d.dispose();
+  const so = make('savedlogin', 'leader', undefined, { FAKE_ACP_LOGGED_OUT: '1' });
+  const soe: any = await so.d.prompt('hi', so.ev).then(() => undefined, (e) => e);
+  check(/로그인이 필요해요/.test(String(soe?.message)), 'without one, it asks to log in first', String(soe?.message));
+  await so.d.dispose();
+
   // -32000 is not always a login: an MCP server's own auth failure still gets the retry without MCP, and a quota
   // error at prompt time keeps its own message.
   const stdio = [{ name: 'docs', command: process.execPath, args: ['-e', ''], env: [] }];
@@ -108,7 +118,7 @@ function make(mode: string, role: Role = 'leader', mcp?: any[], env?: Record<str
 
   // Logged out, the session opens and the prompt fails (Claude Code's adapter): the prompt counts as not sent, so the
   // room keeps its messages, and the next turn starts a new process, which sees the login made in between.
-  const scratch = mkdtempSync(path.join(os.tmpdir(), 'agentide-drv-'));
+  const scratch = mkdtempSync(path.join(os.tmpdir(), 'ai-de-drv-'));
   const authFile = path.join(scratch, 'authed');
   const pa = make('promptauth', 'leader', undefined, { FAKE_ACP_AUTH_FILE: authFile });
   await pa.ready;
@@ -225,7 +235,110 @@ for (const mode of ['nomode', 'modefail']) {
   await t.d.dispose();
 }
 
-// The bridge closes its call to AgentIDE when the agent cancels the tool call, so the asked agent is stopped.
+// What a permission request is about reaches the user, whichever way the agent tells it.
+{
+  const asked = async (mode: string) => {
+    const t = make(mode, 'leader');
+    await t.ready;
+    let ask: any;
+    await t.d.prompt('go', { ...t.ev, onPermission: async (a) => ((ask = a), 'yes') });
+    await t.d.dispose();
+    return ask;
+  };
+  const [bare, text, vague, moved, batch, where, claude, codex] = await Promise.all(['askbare', 'asktext', 'askvague', 'askmoved', 'askbatch', 'askwhere', 'askclaude', 'askcwd'].map(asked));
+  const told = (a: any) => JSON.stringify([a.command, a.about, a.beside]);
+  check(told(claude) === JSON.stringify(['cat a.txt\nrm b.txt', 'Clean up the test', 'timeout: 5000']), 'a command, what it is for and the rest are told apart, the description once', told(claude));
+  check(told(codex) === JSON.stringify(['git status', null, 'cwd: C:\\p\n\nNetwork: on\n\n파일:\nC:\\p\\todo.html']), 'where a command runs, and what else it asks for, comes with it', told(codex));
+  check(told(text) === JSON.stringify(['npm test', null, null]) && told(vague) === JSON.stringify(['npm publish', null, 'Do you want to proceed?']) && told(bare) === JSON.stringify([null, null, null]), 'a command told as text, or when the call began, counts; an edit is none', [text, vague, bare].map(told).join());
+  check(batch.paths?.join() === 'src/a.ts,a.ts,.git/config,src/b.ts,.env-local' && batch.detail.endsWith('파일:\na.ts') && /"count":1/.test(JSON.parse(batch.raw).join()) && /Two files/.test(batch.detail) && /config/.test(batch.detail), 'every file of a batch of edits counts, and a later word about the call does not hide its input', JSON.stringify(batch));
+  check(where.detail === '파일:\nsrc/a.ts' && where.raw === undefined, 'a request that tells only its file shows that', JSON.stringify(where));
+  check(bare.title === 'Editing a.txt' && bare.kind === 'edit' && bare.detail === 'path: a.txt\ntext: new\n\n파일:\nC:\\p\\a.txt' && bare.paths?.join() === 'C:\\p\\a.txt,a.txt', 'a request that only names its call is shown with what the call said', JSON.stringify(bare));
+  check(text.title === 'Bash' && text.kind === 'execute' && text.detail === 'npm test', 'a command told as text is shown', JSON.stringify(text));
+  check(vague.detail === 'command: npm publish\n\nDo you want to proceed?', 'a request that only says "proceed?" shows the command it is about', JSON.stringify(vague));
+  check(moved.paths?.join() === '.git/config,src/a.ts' && moved.detail === 'file_path: .git/config\n\n파일:\nsrc/a.ts', 'a file named only in the input counts, beside the one told before', JSON.stringify(moved));
+}
+
+// A request that comes after the stop gets no yes, and a stopped turn's change of mode can't overtake the next turn's.
+{
+  const t = make('asklate');
+  await t.ready;
+  const p = t.d.prompt('go', { ...t.ev, onPermission: async () => 'yes' });
+  for (let i = 0; i < 100 && !t.text().includes('received'); i++) await sleep(50);
+  await t.d.cancel();
+  await p;
+  check(t.text().endsWith('told cancelled'), 'asked after the stop, the agent hears cancelled', t.text());
+  await t.d.dispose();
+
+  const s = make('slowmode', 'advisor');
+  await s.ready;
+  await s.d.start();
+  void s.d.setRole('leader');
+  await sleep(50);
+  await s.d.setRole('advisor');
+  await s.d.prompt('look', s.ev);
+  check(s.text().endsWith('in plan'), "an advisor's prompt waits for a change of mode still on its way, and undoes it", `${s.text()} | ${s.logs.filter((l) => l.startsWith('모드')).join(' | ')}`);
+  await s.d.dispose();
+}
+
+// Made an advisor while it answers: it stops there, and goes on only once it is in the advisor's mode.
+{
+  const run = async (mode: string) => {
+    const t = make(mode, 'leader');
+    await t.ready;
+    const p = t.d.prompt('work', t.ev).then((x) => x.stopReason, (e) => e.message);
+    for (let i = 0; i < 100 && !t.text().includes('received'); i++) await sleep(20);
+    const t0 = Date.now();
+    await t.d.setRole('advisor');
+    const how = await p;
+    const again = mode === 'hang' || mode === 'dies' ? '' : await t.d.prompt('look', t.ev).then((x) => x.stopReason, (e) => e.message);
+    await t.d.dispose();
+    return { how, again, text: t.text(), ms: Date.now() - t0 };
+  };
+  const [slow, fail, hang, dies] = await Promise.all(['slowmode', 'modefail', 'hang', 'dies'].map(run));
+  check(slow.how === 'end_turn' && slow.text.startsWith('prompt 1 receivedprompt 2 received in plan') && slow.again === 'end_turn', 'made an advisor half way, an agent stops and goes on in the mode for it', JSON.stringify(slow));
+  check(fail.how === 'cancelled' && /prompt 1 received\n\n\(자문용 모드로/.test(fail.text) && !fail.text.includes('prompt 2') && /자문용 모드/.test(fail.again), 'when that mode is refused, it stays stopped', JSON.stringify(fail));
+  // Added by hand with a mode for the leader only: as an advisor it goes back to the one it began in.
+  const own = make('slowmode', 'leader', undefined, undefined, { modes: { leader: 'default' } });
+  await own.ready;
+  await own.d.prompt('work', own.ev);
+  const p = own.d.prompt('more', own.ev);
+  for (let i = 0; i < 100 && !own.text().includes('prompt 2 received'); i++) await sleep(20);
+  await own.d.setRole('advisor');
+  await p;
+  await own.d.dispose();
+  check(own.text() === 'prompt 1 received in defaultprompt 2 receivedprompt 3 received in auto', "without a mode for advisors the agent's first one is used, not the leader's", own.text());
+  check(hang.how === 'cancelled' && hang.ms > 9000 && hang.ms < 20000, 'one that does not stop is ended', JSON.stringify(hang));
+  check(/프로세스가 종료됐어요/.test(dies.how), 'one that goes away by itself then is an error, not a stop', JSON.stringify(dies));
+}
+
+// Some agents end their turn when a request is refused (Grok Build): an advisor, refused by the app itself, is asked to go on.
+{
+  const run = async (mode: string, role: Role, answer: 'yes' | 'no') => {
+    const t = make(mode, role);
+    await t.ready;
+    const r = await t.d.prompt('check it', { ...t.ev, onPermission: async () => answer }).then((x) => x.stopReason, (e) => e.message);
+    await t.d.dispose();
+    return `${r}: ${t.text()}`;
+  };
+  const [once, twice, ever, lead, allowed] = await Promise.all([run('asks', 'advisor', 'no'), run('asks2', 'advisor', 'no'), run('asksever', 'advisor', 'no'), run('asks', 'leader', 'no'), run('asks', 'leader', 'yes')]);
+  check(once === 'end_turn: prompt 1 received refusedprompt 2 received done', 'an advisor whose turn ended at a refused request is asked to go on, and answers', once);
+  check(twice.startsWith('end_turn: ') && twice.includes('prompt 3 received done'), 'also when it asks for something again', twice);
+  check(ever.startsWith('cancelled: ') && ever.includes('prompt 4 ') && !ever.includes('prompt 5 '), 'but not without end', ever);
+  check(lead === 'cancelled: prompt 1 received refused' && allowed === 'end_turn: prompt 1 received allowed', "a leader's turn stays ended: the user refused, and says what to do instead", `${lead} / ${allowed}`);
+  const t = make('asks', 'advisor');
+  await t.ready;
+  let answer: (v: string | null) => void = () => undefined;
+  const p = t.d.prompt('check it', { ...t.ev, onPermission: () => new Promise((r) => (answer = r)) }).then((x) => x.stopReason, (e) => e.message);
+  for (let i = 0; i < 100 && !t.text(); i++) await sleep(50);
+  await sleep(200);
+  void t.d.cancel();
+  answer(null);
+  const how = await p;
+  check(how === 'cancelled' && t.text().startsWith('prompt 1 received') && !t.text().includes('prompt 2'), 'stopped by the user, it is not asked to go on', `${how}: ${t.text()}`);
+  await t.d.dispose();
+}
+
+// The bridge closes its call to Ai-De when the agent cancels the tool call, so the asked agent is stopped.
 {
   let open = 0;
   let closedEarly = 0;
@@ -242,7 +355,7 @@ for (const mode of ['nomode', 'modefail']) {
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
   const port = (srv.address() as any).port;
   const child = spawn(process.execPath, [path.join(root, 'dist', 'mcp-bridge.js')], {
-    env: { ...process.env, AGENTIDE_BRIDGE_URL: `http://127.0.0.1:${port}`, AGENTIDE_BRIDGE_TOKEN: 'tok', AGENTIDE_AGENT: 'a' },
+    env: { ...process.env, AI_DE_BRIDGE_URL: `http://127.0.0.1:${port}`, AI_DE_BRIDGE_TOKEN: 'tok', AI_DE_AGENT: 'a' },
     stdio: ['pipe', 'pipe', 'inherit'],
   });
   let out = '';

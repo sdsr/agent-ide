@@ -1,11 +1,13 @@
 // The tasks tab: parallel tasks in their own git worktrees, and the per-project commands that prepare, check and follow them.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { DiffComment, TaskHooks, TaskInfo, TaskSchedule, TaskSpent, TaskStage } from '../core/types';
 import { durationText } from './Chat';
 import { call } from './api';
+import { Chevron, Icon } from './icons';
 import { EmptyState } from './Mascot';
+import { MenuButton, type MenuEntry } from './Menu';
 import { TaskFiles } from './TaskFiles';
-import { DiffView, money, timeText, tokens, useApp } from './util';
+import { DiffView, money, NoRepo, timeText, tokens, useApp, useDraft, useOneAtATime } from './util';
 
 const ST_LABEL: Record<string, string> = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', cancelled: '중단', merged: '병합됨', discarded: '폐기됨' };
 const STAGE_LABEL: Record<TaskStage, string> = { setup: '작업 준비 중', check: '확인 중', merge: '병합 중', postMerge: '병합 후 명령 중', pr: 'PR 만드는 중', sync: '최신 반영 중' };
@@ -19,11 +21,10 @@ const short = (s: string) => (s.split('\n').filter(Boolean).length > 1 ? `${s.sp
 function HookSettings() {
   const { state, act, toast } = useApp();
   const hooks = state.room!.settings.hooks ?? NO_HOOKS;
-  const [open, setOpen] = useState(false);
-  const [d, setD] = useState<Draft>(() => toDraft(hooks));
-  useEffect(() => {
-    if (!open) setD(toDraft(hooks));
-  }, [open, hooks]);
+  const [open, setOpen] = useDraft('hooks.open', false);
+  // What was edited and not saved; folding the form or leaving the tab keeps it, 「닫기」 drops it.
+  const [edited, setD] = useDraft<Draft | null>('hooks.edited', null);
+  const d = edited ?? toDraft(hooks);
   const changed = JSON.stringify(d) !== JSON.stringify(toDraft(hooks));
   const set = (k: keyof Draft) => (e: React.ChangeEvent<HTMLTextAreaElement | HTMLInputElement>) => setD({ ...d, [k]: e.target.value });
   const parts = [
@@ -38,16 +39,18 @@ function HookSettings() {
     const r = await act('room.settings', { patch: { hooks: { ...d, copy: d.copy.split(/\r?\n/) } } });
     if (r !== undefined) {
       toast('작업 준비·병합 설정을 저장했어요', 'info');
+      setD(null);
       setOpen(false);
     }
   };
 
   return (
-    <div className="task hooks">
-      <div className="t-head" style={{ cursor: 'pointer' }} onClick={() => setOpen(!open)}>
-        <span className="t-title">{open ? '▾' : '▸'} 작업 준비·병합 설정</span>
-        {!open && <span className="hint hooks-sum">{parts.length ? parts.join(' · ') : '설정 없음'}</span>}
-      </div>
+    <div className={`fold${open ? ' open' : ''}`}>
+      <button type="button" className="fold-line" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Chevron open={open} />
+        작업 준비·병합 설정
+        {!open && parts.length > 0 && <span className="hint hooks-sum">{parts.join(' · ')}</span>}
+      </button>
       {open && (
         <div className="hooks-form">
           <label>
@@ -67,18 +70,24 @@ function HookSettings() {
             <textarea className="inp mono" rows={2} placeholder="npm install" value={d.postMerge} onChange={set('postMerge')} />
           </label>
           <label>
-            개발 서버 명령 <span className="hint">작업 카드의 「개발 서버」가 작업 폴더의 PowerShell 터미널에서 실행해요</span>
+            개발 서버 명령 <span className="hint">작업 카드 메뉴의 「개발 서버 실행」이 작업 폴더의 PowerShell 터미널에서 실행해요</span>
             <textarea className="inp mono" rows={1} placeholder="npm run dev" value={d.dev} onChange={set('dev')} />
           </label>
           <div className="hint">
-            명령은 Windows PowerShell로 한 줄씩 차례로 실행하고, 실패한 줄(종료 코드가 0이 아니거나 오류가 난 명령)에서 멈춰요. 입력을 기다리는 명령은 쓸 수 없어요. 환경 변수 AGENTIDE_PROJECT, AGENTIDE_TASK_DIR,
-            AGENTIDE_TASK_BRANCH, AGENTIDE_TASK_ID를 쓸 수 있어요. 복사하거나 준비 명령이 만든 파일은 에이전트가 고치지 않는 한 작업 커밋에 들어가지 않아요. 이 설정은 이 컴퓨터의 앱 데이터에만 저장돼요.
+            명령은 Windows PowerShell로 한 줄씩 차례로 실행하고, 실패한 줄(종료 코드가 0이 아니거나 오류가 난 명령)에서 멈춰요. 입력을 기다리는 명령은 쓸 수 없어요. 환경 변수 AI_DE_PROJECT, AI_DE_TASK_DIR,
+            AI_DE_TASK_BRANCH, AI_DE_TASK_ID를 쓸 수 있어요. 복사하거나 준비 명령이 만든 파일은 에이전트가 고치지 않는 한 작업 커밋에 들어가지 않아요. 이 설정은 이 컴퓨터의 앱 데이터에만 저장돼요.
           </div>
           <div className="t-actions">
             <button className="btn small primary" disabled={!changed} onClick={save}>
               저장
             </button>
-            <button className="btn small ghost" onClick={() => setOpen(false)}>
+            <button
+              className="btn small ghost"
+              onClick={() => {
+                setD(null);
+                setOpen(false);
+              }}
+            >
               닫기
             </button>
           </div>
@@ -99,9 +108,10 @@ function Schedules() {
   const room = state.room!;
   const list = room.settings.schedules ?? [];
   const enabled = (state.config?.profiles ?? []).filter((p) => p.enabled);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useDraft('schedule.open', false);
+  const [starting, startOnce] = useOneAtATime();
   const blank = (): TaskSchedule => ({ id: '', name: '', time: '09:00', days: [1, 2, 3, 4, 5], agentIds: enabled[0] ? [enabled[0].id] : [], description: '', enabled: true });
-  const [draft, setDraft] = useState<TaskSchedule | null>(null);
+  const [draft, setDraft] = useDraft<TaskSchedule | null>('schedule.edited', null);
   const save = async (next: TaskSchedule[]) => (await act('room.settings', { patch: { schedules: next } })) !== undefined;
   const submit = async () => {
     if (!draft) return;
@@ -113,15 +123,12 @@ function Schedules() {
   };
   const set = (patch: Partial<TaskSchedule>) => setDraft((d) => (d ? { ...d, ...patch } : d));
   return (
-    <div className="task hooks">
-      <div className="t-head" style={{ cursor: 'pointer' }} onClick={() => setOpen(!open)}>
-        <span className="t-title">{open ? '▾' : '▸'} 예약 실행</span>
-        {!open && (
-          <span className="hint hooks-sum">
-            {list.length ? list.map((s) => `${s.enabled ? '' : '(꺼짐) '}${s.name} ${daysText(s.days)} ${s.time}`).join(' · ') : '예약 없음'}
-          </span>
-        )}
-      </div>
+    <div className={`fold${open ? ' open' : ''}`}>
+      <button type="button" className="fold-line" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Chevron open={open} />
+        예약 실행
+        {!open && list.length > 0 && <span className="hint hooks-sum">{list.map((s) => `${s.enabled ? '' : '(꺼짐) '}${s.name} ${daysText(s.days)} ${s.time}`).join(' · ')}</span>}
+      </button>
       {open && (
         <div className="hooks-form">
           <div className="hint">정한 요일·시각에 작업을 맡겨요. 앱이 켜져 있고 이 프로젝트가 열려 있을 때만 돌아요. 그 시각을 10분 넘게 놓치면 건너뛰고, 지난번 작업이 아직 돌고 있어도 건너뛰어요.</div>
@@ -140,7 +147,7 @@ function Schedules() {
                     {ran ? ` · 마지막 실행 ${timeText(ran)}` : ''}
                   </div>
                 </div>
-                <button className="btn small ghost" onClick={async () => (await act<string[]>('schedule.run', { id: s.id }))?.length && toast(`「${s.name}」 작업을 맡겼어요`, 'info')}>
+                <button className="btn small ghost" disabled={starting} onClick={() => startOnce(async () => (await act<string[]>('schedule.run', { id: s.id }))?.length && toast(`「${s.name}」 작업을 맡겼어요`, 'info'))}>
                   지금 실행
                 </button>
                 <button className="btn small ghost" onClick={() => setDraft({ ...s })}>
@@ -216,7 +223,8 @@ function spentText(s: TaskSpent, runs?: number): string {
 /** The tasks of this project together; cost in each currency reported. */
 function Totals({ tasks }: { tasks: TaskInfo[] }) {
   const done = tasks.filter((t) => t.spent);
-  if (!done.length) return null;
+  // One task's own line says the same.
+  if (done.length < 2) return null;
   let ms = 0;
   let input = 0;
   let output = 0;
@@ -293,22 +301,17 @@ function PrLine({ t }: { t: TaskInfo }) {
 }
 
 /** What a person has to do before this task is merged; a merge waits until every one is ticked. */
-function Todos({ t }: { t: TaskInfo }) {
+function Todos({ t, adding, onClose }: { t: TaskInfo; adding: boolean; onClose: () => void }) {
   const { act } = useApp();
   const [text, setText] = useState('');
-  const [open, setOpen] = useState(false);
   const list = t.todos ?? [];
   const live = t.status !== 'merged' && t.status !== 'discarded';
-  const add = async () => {
-    if (!text.trim()) return;
-    if ((await act('task.todo', { id: t.id, add: text })) !== undefined) setText('');
-  };
-  if (!list.length && !open)
-    return live ? (
-      <button className="btn small ghost todo-add" onClick={() => setOpen(true)} title="병합 전에 사람이 직접 할 일(화면 확인, 수동 테스트)을 적어요. 모두 체크해야 병합돼요">
-        + 병합 전 할 일
-      </button>
-    ) : null;
+  const [, once] = useOneAtATime();
+  const add = () =>
+    once(async () => {
+      if (text.trim() && (await act('task.todo', { id: t.id, add: text })) !== undefined) setText('');
+    });
+  if (!list.length && !adding) return null;
   return (
     <div className="todos">
       {list.map((x) => (
@@ -318,23 +321,24 @@ function Todos({ t }: { t: TaskInfo }) {
             {x.text}
           </label>
           {live && (
-            <button className="btn small ghost" onClick={() => act('task.todo', { id: t.id, remove: x.id })} title="지우기">
-              ✕
+            <button className="icon-btn" onClick={() => act('task.todo', { id: t.id, remove: x.id })} title="지우기" aria-label="지우기">
+              <Icon name="close" size={14} />
             </button>
           )}
         </div>
       ))}
-      {live && (
+      {live && adding && (
         <div className="row" style={{ gap: 6 }}>
           <input
             className="inp"
-            placeholder="병합 전 할 일 (Enter로 추가)"
+            autoFocus
+            placeholder="병합 전에 직접 확인할 일 (Enter로 추가)"
             value={text}
             maxLength={300}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) void add();
-              if (e.key === 'Escape') setOpen(false);
+              if (e.key === 'Escape') onClose();
             }}
           />
           <button className="btn small" disabled={!text.trim()} onClick={add}>
@@ -346,14 +350,32 @@ function Todos({ t }: { t: TaskInfo }) {
   );
 }
 
+const FOLLOW_TIP = '같은 작업 폴더에서 에이전트에게 더 시켜요. 변경을 열고 줄을 누르면 코멘트를 달 수 있어요';
+
+/** How much a task changed, from the last line of git's own summary: "1 file changed, 10 insertions(+), 2 deletions(-)". */
+function DiffCount({ stat }: { stat: string }) {
+  const n = (re: RegExp) => Number(re.exec(stat)?.[1] ?? 0);
+  const files = n(/(\d+) files? changed/);
+  if (!files) return null;
+  return (
+    <span className="lines" title={stat.trim()}>
+      <span className="add">+{n(/(\d+) insertions?/)}</span> <span className="del">−{n(/(\d+) deletions?/)}</span>
+    </span>
+  );
+}
+
+const NO_COMMENTS: DiffComment[] = [];
+
 function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDiff: (t: TaskInfo) => void }) {
   const { state, act, toast, confirm, showTab } = useApp();
   const [files, setFiles] = useState(false);
+  const [adding, setAdding] = useState(false);
   // The follow-up box (null: closed) and the comments on the diff that go with it.
-  const [follow, setFollow] = useState<string | null>(null);
-  const [comments, setComments] = useState<DiffComment[]>([]);
+  const [follow, setFollow] = useDraft<string | null>(`task:${t.id}:follow`, null);
+  const [comments, setComments] = useDraft(`task:${t.id}:comments`, NO_COMMENTS);
+  const [sending, sendOnce] = useOneAtATime();
   const terminal = async (dev = false) => {
-    const r = await act('pty.open', { shell: localStorage.getItem('agentide.shell') ?? 'powershell', cols: 80, rows: 24, taskId: t.id, dev });
+    const r = await act('pty.open', { shell: localStorage.getItem('ai-de.shell') ?? 'powershell', cols: 80, rows: 24, taskId: t.id, dev });
     if (r !== undefined) showTab('term');
   };
   const hooks = state.room!.settings.hooks ?? NO_HOOKS;
@@ -373,13 +395,16 @@ function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDif
     if (!(await confirm({ title: t.group ? '이 결과로 병합' : '작업 병합', body, ok, danger: skipCheck || others.length > 0 }))) return;
     const action = t.group ? 'task.pick' : 'task.merge';
     let r: { discarded: string[] } | undefined;
-    try {
-      r = await call<{ discarded: string[] }>(action, { id: t.id, skipCheck });
-    } catch (e: any) {
-      // Changes in the task folder that no commit has: merging removes the folder with them.
-      if (e?.code !== 'UNCOMMITTED') return toast(e?.message ?? String(e));
-      if (!(await confirm({ title: '커밋 안 된 수정', body: e.message, ok: '버리고 병합', danger: true }))) return;
-      r = await act<{ discarded: string[] }>(action, { id: t.id, skipCheck, dropUncommitted: true });
+    for (let dropUncommitted = false; ; dropUncommitted = true) {
+      try {
+        r = await call<{ discarded: string[] }>(action, { id: t.id, skipCheck, dropUncommitted });
+        break;
+      } catch (e: any) {
+        // Changes in the task folder that no commit has: merging removes the folder with them. Asked again when more of
+        // them turn up while this question is open.
+        if (e?.code !== 'UNCOMMITTED') return toast(e?.message ?? String(e));
+        if (!(await confirm({ title: '커밋 안 된 수정', body: e.message, ok: '버리고 병합', danger: true }))) return;
+      }
     }
     if (r !== undefined) toast(`작업 #${t.id}을 병합했어요` + (r?.discarded?.length ? ` (나머지 ${r.discarded.length}개 폐기)` : ''), 'info');
   };
@@ -401,25 +426,60 @@ function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDif
   const hasFolder = t.status === 'running' || finished;
   const canFollow = finished && !t.prUrl && !busy;
   const openTodos = (t.todos ?? []).filter((x) => !x.done).length;
-  const sendFollow = async () => {
-    const r = await act('task.followup', { id: t.id, text: follow ?? '', comments });
-    if (r === undefined) return;
-    setFollow(null);
-    setComments([]);
-    toast(`작업 #${t.id}에 후속 지시를 보냈어요`, 'info');
+  const sendFollow = () =>
+    sendOnce(async () => {
+      const r = await act('task.followup', { id: t.id, text: follow ?? '', comments });
+      if (r === undefined) return;
+      setFollow(null);
+      setComments(NO_COMMENTS);
+      toast(`작업 #${t.id}에 후속 지시를 보냈어요`, 'info');
+    });
+
+  const toggleFollow = () => setFollow(follow === null ? '' : null);
+  const live = t.status !== 'merged' && t.status !== 'discarded';
+  const discard = async () => {
+    const body = `작업 #${t.id}의 worktree와 브랜치를 지울까요? 되돌릴 수 없어요.` + (t.prUrl ? '\nGitHub의 PR과 원격 브랜치는 그대로 남아요.' : '');
+    if (await confirm({ title: '작업 폐기', body, ok: '폐기', danger: true })) act('task.discard', { id: t.id });
   };
+  const folder = hasFolder && !t.discarding;
+  const menu: MenuEntry[] = [
+    { text: `브랜치 ${t.branch}` },
+    canFollow && t.status === 'done' && { label: '후속 지시', icon: 'comment', title: FOLLOW_TIP, onClick: toggleFollow },
+    t.status === 'done' && !t.prUrl && !!t.diffStat && { label: 'PR 만들기', icon: 'pr', disabled: busy, title: '작업 브랜치를 올리고 GitHub PR을 만들어요 (gh 필요)', onClick: () => void pr() },
+    finished && !!hooks.check && { label: '확인 실행', icon: 'check', disabled: busy, title: `작업 폴더에서 실행: ${hooks.check}`, onClick: () => void act('task.check', { id: t.id }) },
+    t.status === 'done' &&
+      !!hooks.check &&
+      !!t.check &&
+      !t.check.ok && { label: t.group ? '확인 없이 이걸로 병합' : '확인 없이 병합', icon: 'alert', disabled: busy || openTodos > 0, onClick: () => void merge(true) },
+    live && { label: '병합 전 할 일 적기', icon: 'list', title: '병합 전에 사람이 직접 할 일(화면 확인, 수동 테스트)을 적어요. 모두 체크해야 병합돼요', onClick: () => setAdding(true) },
+    'line',
+    folder && { label: '작업 폴더 파일 보기', icon: 'folder', title: '작업 폴더의 파일을 읽기 전용으로 봐요', onClick: () => setFiles(true) },
+    folder && { label: '작업 폴더 터미널', icon: 'terminal', title: '이 작업 폴더에서 터미널을 열어요', onClick: () => void terminal() },
+    folder && !!hooks.dev && { label: '개발 서버 실행', icon: 'eye', title: `작업 폴더의 터미널에서 실행: ${hooks.dev}`, onClick: () => void terminal(true) },
+    'line',
+    live && {
+      label: '폐기',
+      icon: 'trash',
+      danger: true,
+      disabled: !!t.discarding || (t.stage === 'merge' && !t.waiting) || t.stage === 'postMerge' || t.stage === 'pr' || t.stage === 'sync',
+      onClick: () => void discard(),
+    },
+  ];
 
   return (
     <div className="task">
       <div className="t-head">
         <span className={`st ${t.status}`}>{ST_LABEL[t.status]}</span>
-        {t.discarding ? <span className="st running">폐기 중</span> : t.stage && <span className="st running">{t.waiting ? '병합 대기' : STAGE_LABEL[t.stage]}</span>}
         <span className="t-title" title={t.description}>
-          #{t.id} @{t.agentId} · {t.title}
+          {t.title}
         </span>
-        <span className="hint">{timeText(t.createdAt)}</span>
+        <MenuButton title={`작업 #${t.id} 메뉴`} items={menu} />
       </div>
-      <div className="hint">브랜치 {t.branch}</div>
+      <div className="hint t-sub" title={`맡긴 시각 ${timeText(t.createdAt)} · 브랜치 ${t.branch}`}>
+        #{t.id} @{t.agentId}
+        {t.spent && ` · ${spentText(t.spent, t.runs)}`}
+        {(t.discarding || t.stage) && <span className="stage"> · {t.discarding ? '폐기 중' : t.waiting ? '병합 대기' : STAGE_LABEL[t.stage!]}</span>}
+      </div>
       {t.waiting && !t.discarding && (
         <div className="row hint" style={{ gap: 8 }}>
           <span>{t.waiting}</span>
@@ -428,9 +488,7 @@ function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDif
           </button>
         </div>
       )}
-      {t.spent && <div className="hint">{spentText(t.spent, t.runs)}</div>}
-      {t.diffStat && <pre>{t.diffStat}</pre>}
-      {t.error && <pre style={{ color: 'var(--err)' }}>{t.error}</pre>}
+      {t.error && <pre className="t-err">{t.error}</pre>}
       {t.note && (
         <div className="hint" style={{ color: 'var(--warn)' }}>
           {t.note}
@@ -440,12 +498,12 @@ function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDif
         const other = state.room!.tasks.find((x) => x.id === o.id);
         return (
           <div key={o.id} className="hint overlap">
-            ⚠ #{o.id}{other ? ` @${other.agentId}` : ''}와 같은 파일을 고쳤어요: {o.files.join(', ')}
+            #{o.id}{other ? ` @${other.agentId}` : ''}와 같은 파일을 고쳤어요: {o.files.join(', ')}
           </div>
         );
       })}
       {!!t.overlap?.project.length && (
-        <div className="hint overlap">⚠ 작업을 시작한 뒤 프로젝트에서도 바뀐 파일이에요: {t.overlap.project.join(', ')}. 병합할 때 충돌할 수 있어요.</div>
+        <div className="hint overlap">작업을 시작한 뒤 프로젝트에서도 바뀐 파일이에요: {t.overlap.project.join(', ')}. 병합할 때 충돌할 수 있어요.</div>
       )}
       {!!t.behind && t.status === 'done' && (
         <div className="row hint" style={{ gap: 8 }}>
@@ -458,7 +516,7 @@ function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDif
         </div>
       )}
       {t.prUrl && <PrLine t={t} />}
-      {(t.todos?.length || (t.status !== 'merged' && t.status !== 'discarded')) && <Todos t={t} />}
+      <Todos t={t} adding={adding} onClose={() => setAdding(false)} />
       {t.check && t.status !== 'merged' && t.status !== 'discarded' && (
         <details className="t-check">
           <summary className={t.check.ok ? 'ok' : 'err'}>
@@ -468,29 +526,9 @@ function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDif
         </details>
       )}
       <div className="t-actions">
-        {(t.status === 'running' || finished) && (
-          <button className="btn small" onClick={() => onDiff(t)}>
-            diff 보기
-          </button>
-        )}
         {t.status === 'done' && (
           <button className="btn small primary" disabled={busy || openTodos > 0} onClick={() => merge()} title={openTodos ? `끝나지 않은 할 일이 ${openTodos}개 있어요` : undefined}>
             {t.group ? '이걸로 병합' : '병합'}
-          </button>
-        )}
-        {t.status === 'done' && hooks.check && t.check && !t.check.ok && (
-          <button className="btn small ghost" disabled={busy || openTodos > 0} onClick={() => merge(true)}>
-            {t.group ? '확인 없이 이걸로 병합' : '확인 없이 병합'}
-          </button>
-        )}
-        {t.status === 'done' && !t.prUrl && !!t.diffStat && (
-          <button className="btn small" disabled={busy} onClick={pr} title="작업 브랜치를 올리고 GitHub PR을 만들어요 (gh 필요)">
-            PR 만들기
-          </button>
-        )}
-        {finished && hooks.check && (
-          <button className="btn small" disabled={busy} onClick={() => act('task.check', { id: t.id })} title={`작업 폴더에서 실행: ${hooks.check}`}>
-            확인 실행
           </button>
         )}
         {canFollow && t.check && !t.check.ok && (
@@ -498,9 +536,16 @@ function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDif
             에이전트에게 고치게 하기
           </button>
         )}
-        {canFollow && (
-          <button className="btn small" onClick={() => setFollow(follow === null ? '' : null)} title="같은 작업 폴더에서 에이전트에게 더 시켜요. diff의 줄을 누르면 코멘트를 달 수 있어요">
+        {/* A task that did not finish: carrying on is the next step. For a done one it is in the menu. */}
+        {canFollow && t.status !== 'done' && (
+          <button className="btn small" onClick={toggleFollow} title={FOLLOW_TIP}>
             후속 지시
+          </button>
+        )}
+        {(t.status === 'running' || finished) && (
+          <button className="btn small" aria-expanded={diff !== null} onClick={() => onDiff(t)}>
+            {diff !== null ? '변경 닫기' : '변경 보기'}
+            {diff === null && t.diffStat && <DiffCount stat={t.diffStat} />}
           </button>
         )}
         {(t.status === 'running' || t.status === 'queued') && !t.discarding && (
@@ -513,49 +558,22 @@ function TaskCard({ t, diff, onDiff }: { t: TaskInfo; diff: string | null; onDif
             명령 중지
           </button>
         )}
-        {t.status !== 'merged' && t.status !== 'discarded' && (
-          <button
-            className="btn small ghost"
-            disabled={!!t.discarding || (t.stage === 'merge' && !t.waiting) || t.stage === 'postMerge' || t.stage === 'pr' || t.stage === 'sync'}
-            onClick={async () => {
-              const body = `작업 #${t.id}의 worktree와 브랜치를 지울까요? 되돌릴 수 없어요.` + (t.prUrl ? '\nGitHub의 PR과 원격 브랜치는 그대로 남아요.' : '');
-              if (await confirm({ title: '작업 폐기', body, ok: '폐기', danger: true })) act('task.discard', { id: t.id });
-            }}
-          >
-            폐기
-          </button>
-        )}
       </div>
-      {hasFolder && !t.discarding && (
-        <div className="t-actions t-folder">
-          <span className="hint">작업 폴더</span>
-          <button className="btn small ghost" onClick={() => terminal()} title="이 작업 폴더에서 터미널을 열어요">
-            터미널
-          </button>
-          {hooks.dev && (
-            <button className="btn small ghost" onClick={() => terminal(true)} title={`작업 폴더의 터미널에서 실행: ${hooks.dev}`}>
-              개발 서버
-            </button>
-          )}
-          <button className="btn small ghost" onClick={() => setFiles(true)} title="작업 폴더의 파일을 읽기 전용으로 봐요">
-            파일
-          </button>
-        </div>
-      )}
       {follow !== null && canFollow && (
         <div className="followup">
           <textarea
             className="inp"
             rows={3}
             autoFocus
-            placeholder="에이전트에게 더 시킬 일이나 고칠 점을 적어 주세요. diff를 열고 줄을 누르면 그 줄에 코멘트를 달 수 있어요."
+            placeholder="에이전트에게 더 시킬 일이나 고칠 점을 적어 주세요. 「변경 보기」에서 줄을 누르면 그 줄에 코멘트를 달 수 있어요."
             value={follow}
+            readOnly={sending}
             onChange={(e) => setFollow(e.target.value)}
           />
-          {comments.length > 0 && <div className="hint">diff 코멘트 {comments.length}개를 같이 보내요.</div>}
+          {comments.length > 0 && <div className="hint">줄 코멘트 {comments.length}개를 같이 보내요.</div>}
           <div className="t-actions">
-            <button className="btn small primary" disabled={!follow.trim() && !comments.length} onClick={sendFollow}>
-              보내기
+            <button className="btn small primary" disabled={sending || (!follow.trim() && !comments.length)} onClick={sendFollow}>
+              {sending ? '보내는 중…' : '보내기'}
             </button>
             <button className="btn small ghost" onClick={() => setFollow(null)}>
               닫기
@@ -614,18 +632,22 @@ export function TasksPanel() {
   const { state, act } = useApp();
   const room = state.room!;
   const enabled = (state.config?.profiles ?? []).filter((p) => p.enabled);
-  const [picked, setPicked] = useState<string[]>(() => (enabled[0] ? [enabled[0].id] : []));
-  const agents = picked.filter((id) => enabled.some((p) => p.id === id));
-  const [desc, setDesc] = useState('');
+  const [picked, setPicked] = useDraft<string[] | null>('task.agents', null);
+  const agents = (picked ?? enabled.slice(0, 1).map((p) => p.id)).filter((id) => enabled.some((p) => p.id === id));
+  const [desc, setDesc] = useDraft('task.text', '');
+  const [giving, giveOnce] = useOneAtATime();
   const [diffOf, setDiffOf] = useState<{ id: string; diff: string; key: string } | null>(null);
   // What the diff depends on: a follow-up or 「최신 반영」 changes it while it is open.
-  const diffKey = (t: TaskInfo) => `${t.status}|${t.baseCommit}|${t.diffStat ?? ''}`;
+  const diffKey = (t: TaskInfo) => `${t.status}|${t.baseCommit}|${t.diffStat ?? ''}|${t.runs ?? 0}|${t.spent?.ms ?? 0}`;
 
+  // Two asked for in a row can answer in the other order: only the last one asked for shows.
+  const asked = useRef(0);
   const showDiff = async (t: TaskInfo) => {
+    const mine = ++asked.current;
     if (diffOf?.id === t.id) return setDiffOf(null);
     const key = diffKey(t);
     const r = await act<{ diff: string }>('task.diff', { id: t.id });
-    if (r) setDiffOf({ id: t.id, diff: r.diff, key });
+    if (r && mine === asked.current) setDiffOf({ id: t.id, diff: r.diff, key });
   };
   const openTask = diffOf ? room.tasks.find((t) => t.id === diffOf.id) : undefined;
   const openKey = openTask ? diffKey(openTask) : '';
@@ -654,45 +676,42 @@ export function TasksPanel() {
 
   return (
     <>
-      {!room.isGitRepo && <div className="note" style={{ marginBottom: 10 }}>병렬 작업은 git 저장소에서만 돼요. 프로젝트 폴더에서 git init 후 첫 커밋을 만들어 주세요.</div>}
-      <div className="task">
-        <div className="row" style={{ marginBottom: 6, flexWrap: 'wrap' }}>
-          <span className="hint">새 작업</span>
+      {!room.isGitRepo && <NoRepo>병렬 작업은 git 저장소에서만 돼요.</NoRepo>}
+      <div className="new-task">
+        <textarea
+          className="inp"
+          rows={2}
+          placeholder={agents.length > 1 ? '맡길 일을 적어 주세요. 고른 에이전트마다 따로 해서 비교할 수 있어요.' : '맡길 일을 적어 주세요. 별도 브랜치에서 작업해요.'}
+          value={desc}
+          onChange={(e) => setDesc(e.target.value)}
+        />
+        <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
           {enabled.map((p) => (
             <label key={p.id} className={`agent-pick ${agents.includes(p.id) ? 'on' : ''}`} title="여러 명을 고르면 같은 일을 각자 따로 해서 결과를 비교할 수 있어요">
               <input type="checkbox" checked={agents.includes(p.id)} onChange={() => toggle(p.id)} />
               {p.name}
             </label>
           ))}
-        </div>
-        <textarea
-          className="inp"
-          style={{ width: '100%', minHeight: 60 }}
-          placeholder={agents.length > 1 ? '할 일을 적으세요. 고른 에이전트마다 따로 worktree에서 같은 일을 해요.' : '할 일을 적으세요. 에이전트가 별도 worktree에서 작업해요.'}
-          value={desc}
-          onChange={(e) => setDesc(e.target.value)}
-        />
-        <div className="t-actions">
+          <div className="spacer" />
           <button
             className="btn primary small"
-            disabled={!desc.trim() || !agents.length || !room.isGitRepo}
-            onClick={async () => {
-              const r = await act('task.create', { agentIds: agents, description: desc.trim() });
-              if (r !== undefined) setDesc('');
-            }}
+            disabled={giving || !desc.trim() || !agents.length || !room.isGitRepo}
+            onClick={() =>
+              giveOnce(async () => {
+                const r = await act('task.create', { agentIds: agents, description: desc.trim() });
+                if (r !== undefined) setDesc((now) => (now === desc ? '' : now));
+              })
+            }
           >
-            {agents.length > 1 ? `${agents.length}명에게 맡기기` : '작업 맡기기'}
+            {giving ? '맡기는 중…' : agents.length > 1 ? `${agents.length}명에게 맡기기` : '작업 맡기기'}
           </button>
         </div>
       </div>
-      {room.isGitRepo && <HookSettings />}
-      {room.isGitRepo && <Schedules />}
-      <Totals tasks={room.tasks} />
       {!rows.length && room.isGitRepo && (
         <EmptyState pose="tasks" size={104}>
           아직 맡긴 작업이 없어요.
           <br />
-          위에 할 일을 적거나 대화에 <code>/task @이름 할 일</code> 을 쓰면 에이전트가 각자 별도 브랜치에서 작업해요.
+          위에 적거나 대화에 <code>/task @이름 할 일</code>이라고 써 주세요.
         </EmptyState>
       )}
       {rows.map((r) =>
@@ -702,6 +721,9 @@ export function TasksPanel() {
           <TaskGroup key={r.id} tasks={r.tasks} diffOf={diffOf} onDiff={showDiff} />
         ),
       )}
+      <Totals tasks={room.tasks} />
+      {room.isGitRepo && <HookSettings />}
+      {room.isGitRepo && <Schedules />}
     </>
   );
 }

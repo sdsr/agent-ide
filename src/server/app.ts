@@ -4,14 +4,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, promises as fsp, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { AcpDriver } from '../core/acp-driver';
+import { AcpDriver, type LoginMethod } from '../core/acp-driver';
 import { ApiDriver, listApiModels } from '../core/api-driver';
 import { Checkpoints } from '../core/checkpoints';
 import * as G from '../core/git';
+import { programsKey, repoPrograms } from '../core/gittrust';
+import { decodeCp949 } from '../core/textfile';
 import { isGitName, leaves, realInside, within } from '../core/paths';
-import { DEFAULT_PROFILES, PROFILE_UPGRADES, upgradeSavedProfiles } from '../core/presets';
-import { killTree, nodeRuntime, programPath, run, which } from '../core/proc';
-import { BRIDGE_SERVER, Room } from '../core/room';
+import { PROFILE_UPGRADES, upgradeSavedProfiles } from '../core/presets';
+import { killTree, nodeRuntime, onEnded, programPath, resolveCommand, run, runtimeDir, setToolsDir, startApart, which } from '../core/proc';
+import { TOOL_COMMANDS, TOOLS, type ToolId } from '../core/providers';
+import { BRIDGE_SERVER, Room, taskDir } from '../core/room';
 import { envCheck, gitIdentity, initRepo, setGitIdentity, type EnvItem, type WindowInfo } from './envcheck';
 import type { AgentProfile, Attachment, ChatMessage, PrStatus, RoomEvent, RoomSettings, StartSetup, TaskInfo, ToolDetail } from '../core/types';
 import { acpMcpServers, BROWSER_MANIFEST, EXAMPLE_MANIFEST, expandCommand, loadPlugins, MANIFEST, pluginFingerprint, pluginInfo, type LoadedPlugin } from './plugins';
@@ -19,8 +22,12 @@ import { readJsonFile, writeFileAtomic } from './files';
 import { listFolders, warmFolders, type FolderListing } from './folders';
 import { parseRegistry, REGISTRY_URL, type RegistryEntry } from '../core/acp-registry';
 import { commitContext, commitFiles, createBranch, createPr, gitStatus, prForBranch, prStatus, push } from './gitops';
+import { GitHub, githubStatus } from './github';
+import type { LastCrash } from './lastrun';
+import type { AppLog } from './log';
 import { SecretStore } from './secrets';
 import { psCall, Terminals } from './terminals';
+import { findLocalServers, Tools } from './tools';
 
 /** How long a connection check may take (Claude's first start can be slow). */
 const CHECK_LIMIT_MS = 90_000;
@@ -31,6 +38,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
   const limit = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(msg)), ms)));
   return Promise.race([p, limit]).finally(() => clearTimeout(timer));
 }
+const SAVE_FAILED = '대화와 프로젝트 설정을 디스크에 저장하지 못했어요. 지금 앱을 닫으면 그 뒤의 내용이 사라질 수 있으니, 디스크에 남은 공간과 데이터 폴더의 권한을 확인해 주세요. 저장이 다시 되면 이 알림은 사라져요.';
 const ATTACHMENT_RE = /^[0-9a-f-]{36}\.(png|jpg|gif|webp)$/;
 const MAX_ATTACHMENT = 3_600_000;
 const MIME_OF_EXT: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
@@ -56,6 +64,11 @@ export interface AppConfig {
   plugins?: Record<string, boolean>;
   /** Project plugin key → its files' fingerprint when it was turned on; a plugin whose files changed is off again. */
   pluginApprovals?: Record<string, string>;
+  /**
+   * Folder (lower case) → the programs its repository's settings start, as the user agreed to them (gittrust's key).
+   * "before": opened by a version that never asked, so those programs have run already; taken as they are.
+   */
+  trustedRepos?: Record<string, string>;
   /** Models each agent offered when it last started or was checked, for the model picker. */
   modelLists?: Record<string, { id: string; name: string }[]>;
   /** One-time profile changes this config has had (PROFILE_UPGRADES), so each runs once. */
@@ -102,10 +115,11 @@ function previewAddress(raw: string): string {
   return u.href;
 }
 
-const PROJECT_INSTRUCTIONS_FILE = 'AGENTIDE.md';
+const PROJECT_INSTRUCTIONS_FILE = 'AI-DE.md';
 /** The file viewer reads this much; bigger files are read-only in the app. */
 const READ_LIMIT = 200_000;
 const NEW_SESSION_TITLE = '새 대화';
+const TIDY_MS = 5 * 60 * 1000;
 
 function isUtf8(bytes: Uint8Array): boolean {
   try {
@@ -113,15 +127,6 @@ function isUtf8(bytes: Uint8Array): boolean {
     return true;
   } catch {
     return false;
-  }
-}
-
-/** Text that isn't UTF-8, for viewing: Korean Windows files are mostly CP949 (a superset of EUC-KR). */
-function decodeLegacy(bytes: Uint8Array): string {
-  try {
-    return new TextDecoder('euc-kr').decode(bytes);
-  } catch {
-    return Buffer.from(bytes).toString('latin1');
   }
 }
 
@@ -154,8 +159,18 @@ export class App {
   private prAsks = new Map<string, Promise<PrStatus>>();
   /** Problems the user should know about (a broken settings file was set aside), shown until dismissed. */
   private warnings: string[] = [];
+  /** Project and conversation files whose last save failed. */
+  private unsaved = new Set<string>();
+  private tidying?: NodeJS.Timeout;
 
-  constructor(dataDir: string, private broadcast: Broadcast) {
+  /** How the last run ended, when it didn't end as it should; set by the server's start-up. */
+  lastCrash?: LastCrash;
+
+  constructor(
+    dataDir: string,
+    private broadcast: Broadcast,
+    private log?: AppLog,
+  ) {
     this.dataDir = dataDir;
     mkdirSync(path.join(dataDir, 'rooms'), { recursive: true });
     this.configFile = path.join(dataDir, 'config.json');
@@ -167,10 +182,20 @@ export class App {
     mkdirSync(this.pluginDir, { recursive: true });
     this.reloadPlugins();
     this.ptys = new Terminals(dataDir, broadcast);
+    // Next to the installed app, so uninstalling it removes them too; with the data in a run from source.
+    const rt = process.env.AI_DE_DATA_DIR ? undefined : runtimeDir();
+    const toolsDir = rt ? path.join(path.dirname(rt), 'tools') : path.join(dataDir, 'tools');
+    setToolsDir(toolsDir);
+    this.tools = new Tools(toolsDir, (info) => broadcast({ type: 'install', info, tools: this.tools.list() }));
+    void this.tools.sweep();
+    void this.lookTools();
+    this.github = new GitHub((login) => broadcast({ type: 'github', login: login ?? null }));
     setTimeout(warmFolders, 3000).unref();
   }
 
   readonly ptys: Terminals;
+  readonly tools: Tools;
+  readonly github: GitHub;
 
   /** A terminal in the project folder. */
   /** A terminal in the project, or in a task's folder; `dev` types the project's dev server command there. */
@@ -181,7 +206,7 @@ export class App {
     const command = dev ? room.snapshot().settings.hooks?.dev : undefined;
     if (dev && !command) throw new Error('개발 서버 명령이 없어요. 작업 탭의 「작업 준비·병합 설정」에 적어 주세요.');
     // Every task terminal knows its task, as the task's commands do. The dev command is written for PowerShell, like them.
-    return this.ptys.open(t.worktree, dev ? 'powershell' : shell, cols, rows, { label: `작업 #${t.id}${dev ? ' 개발 서버' : ''}`, command, taskId: t.id, env: room.taskEnv(t.id) });
+    return this.ptys.open(taskDir(t), dev ? 'powershell' : shell, cols, rows, { label: `작업 #${t.id}${dev ? ' 개발 서버' : ''}`, command, taskId: t.id, env: room.taskEnv(t.id) });
   }
 
   /** How this run's window was opened; set by the server's start-up. */
@@ -225,12 +250,8 @@ export class App {
     return r;
   }
 
-  /** A terminal in the project folder that starts gh's own login; the person answers its questions there. */
-  async envGhLogin() {
-    const room = this.requireRoom();
-    if (!which('gh')) throw new Error('GitHub CLI(gh)가 없어요. 먼저 설치해 주세요: winget install --id GitHub.cli');
-    return this.ptys.open(room.projectDir, 'powershell', 80, 24, { label: 'GitHub 로그인', command: 'gh auth login' });
-  }
+  githubStatus = githubStatus;
+  findLocalServers = () => findLocalServers();
 
   async terminalInfo() {
     return { available: !!(await this.ptys.hostExe()), shells: this.ptys.shells(), terms: this.ptys.list() };
@@ -244,22 +265,26 @@ export class App {
       );
     }
     const c = r.value;
-    if (c?.profiles.length) {
+    if (c) {
       const up = upgradeSavedProfiles(c.profiles, c.upgrades);
       const next: AppConfig = { ...c, profiles: up.profiles, upgrades: up.done, recentProjects: c.recentProjects ?? [] };
+      next.trustedRepos ??= Object.fromEntries(next.recentProjects.map((p) => [p.toLowerCase(), 'before']));
       // Written now so a one-time change is not run again on a later start that saves nothing.
       if (up.changed) writeFileAtomic(this.configFile, JSON.stringify(next, null, 2));
       return next;
     }
-    return { profiles: structuredClone(DEFAULT_PROFILES), recentProjects: [], upgrades: [...PROFILE_UPGRADES] };
+    // No agents yet: the guide or the AI 연결 window adds each one as it is connected.
+    return { profiles: [], recentProjects: [], trustedRepos: {}, upgrades: [...PROFILE_UPGRADES] };
   }
 
   private saveConfig(): void {
     writeFileAtomic(this.configFile, JSON.stringify(this.config, null, 2));
   }
 
-  private warn(text: string): void {
+  /** A notice at the top of every window, until it is dismissed. */
+  warn(text: string): void {
     if (this.warnings.includes(text)) return;
+    this.log?.add('주의', text);
     this.warnings.push(text);
     // The constructor warns before the server sends anything; state() carries the list to windows that connect later.
     if (this.config) setImmediate(() => this.broadcast({ type: 'state', state: this.state() }));
@@ -284,6 +309,11 @@ export class App {
       pluginDir: this.pluginDir,
       dataDir: this.dataDir,
       warnings: this.warnings,
+      // Not the log lines it holds: the report window asks for those.
+      lastCrash: this.lastCrash && { at: this.lastCrash.at, why: this.lastCrash.why, seen: this.lastCrash.seen },
+      tools: this.tools.list(),
+      installs: this.tools.installs(),
+      github: this.github.current,
     };
   }
 
@@ -295,17 +325,70 @@ export class App {
 
   // ---------------------------------------------------------------- project / room
 
-  async openProject(dir: string): Promise<void> {
+  private opening: Promise<unknown> = Promise.resolve();
+  /** Changes of project or conversation, one at a time: each closes the open room and starts another. */
+  private inTurn<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opening.then(fn, fn);
+    this.opening = run.catch(() => undefined);
+    return run;
+  }
+
+  /** `trustGit`: the user was shown the programs the folder's git settings start, and opens it all the same. */
+  openProject(dir: string, trustGit = false): Promise<void> {
+    return this.inTurn(() => this.openProjectNow(dir, trustGit));
+  }
+
+  /** What the user was last asked about: folder (lower case) → the programs named there. */
+  private askedRepos = new Map<string, string>();
+
+  /** Asks before the first git command in a folder whose own git settings would start a program. */
+  private async checkGitPrograms(abs: string, trustGit: boolean): Promise<void> {
+    const id = abs.toLowerCase();
+    const known = (this.config.trustedRepos ??= {});
+    const list = await repoPrograms(abs);
+    if (!list.length) {
+      // Nothing there now: what turns up later is asked about.
+      if (known[id]) {
+        delete known[id];
+        this.saveConfig();
+      }
+      return;
+    }
+    const key = programsKey(list);
+    if (known[id] === key) return;
+    if (known[id] !== 'before' && !(trustGit && this.askedRepos.get(id) === key)) {
+      this.askedRepos.set(id, key);
+      const lines = list.slice(0, 6).map((p) => `· ${p.key} = ${p.value.replace(/\s+/g, ' ').slice(0, 160)}`);
+      throw Object.assign(
+        new Error(
+          `이 폴더의 git 설정에는 폴더를 열기만 해도 실행되는 프로그램이 들어 있어요.\n${lines.join('\n')}${list.length > 6 ? `\n· 외 ${list.length - 6}개` : ''}\n\n` +
+            '직접 설정했거나 믿는 폴더일 때만 여세요. 모르는 사람에게 받은 폴더라면 열지 마세요.',
+        ),
+        { code: 'GIT_PROGRAMS' },
+      );
+    }
+    known[id] = key;
+    this.saveConfig();
+  }
+
+  private async openProjectNow(dir: string, trustGit: boolean): Promise<void> {
     const abs = path.resolve(dir);
     if (!existsSync(abs) || !statSync(abs).isDirectory()) throw new Error(`폴더가 없어요: ${abs}`);
+    await this.checkGitPrograms(abs, trustGit);
     // A turn still running would finish into the new project's conversation and files.
     if (this.room?.isBusy()) throw new Error('에이전트가 응답 중이거나 병렬 작업이 돌고 있어요. 끝나거나 중단한 뒤에 프로젝트를 바꿀 수 있어요.');
     if (this.room) {
       await this.room.dispose();
       this.room = undefined;
     }
+    await this.project?.checkpoints.stopCleaning();
     const h = this.hash(abs);
     this.project = { dir: abs, hash: h, data: this.loadProjectData(abs, h), checkpoints: new Checkpoints(abs, path.join(this.dataDir, 'checkpoints', `${h}.git`)) };
+    // Lets go of old checkpoints while nothing runs. Not right away: the user is about to begin.
+    clearInterval(this.tidying);
+    this.tidying = setInterval(() => {
+      if (!this.busy()) void this.project?.checkpoints.clean().catch((e) => console.error('되돌리기 기록을 정리하지 못했어요:', e?.message ?? e));
+    }, TIDY_MS).unref();
     this.reloadPlugins();
     const data = this.project.data;
     const sid = data.sessions.some((x) => x.id === data.activeSession) ? data.activeSession! : (data.sessions[0]?.id ?? this.addSession().id);
@@ -623,12 +706,26 @@ export class App {
   }
 
   private saveProjectData(): void {
-    if (!this.project) return;
+    if (this.project) this.saveRoomFile(path.join(this.projectDataDir(this.project.hash), 'project.json'), JSON.stringify(this.project.data, null, 2));
+  }
+
+  /**
+   * Writes a project's or a conversation's file. The app keeps running when it can't (disk full, file locked), but says
+   * so: once until saving works again (these files are written all the time), and the notice goes when it does.
+   */
+  private saveRoomFile(file: string, text: string): void {
     try {
-      writeFileAtomic(path.join(this.projectDataDir(this.project.hash), 'project.json'), JSON.stringify(this.project.data, null, 2));
-    } catch {
-      /* disk full or locked: keep running */
+      writeFileAtomic(file, text);
+    } catch (e: any) {
+      if (!this.unsaved.size) this.warn(SAVE_FAILED + ` (${path.basename(file)}: ${e?.code ?? e?.message ?? e})`);
+      this.unsaved.add(file);
+      return;
     }
+    if (!this.unsaved.delete(file) || this.unsaved.size) return;
+    const left = this.warnings.filter((w) => !w.startsWith(SAVE_FAILED));
+    if (left.length === this.warnings.length) return;
+    this.warnings = left;
+    this.broadcast({ type: 'state', state: this.state() });
   }
 
   private titleFrom(text: string): string {
@@ -653,6 +750,8 @@ export class App {
 
   private async startRoom(sessionId: string): Promise<void> {
     const proj = this.project!;
+    // Files of the room before this one are not written again.
+    this.unsaved.clear();
     const file = this.sessionFile(sessionId);
     const r = readJsonFile<{ messages: ChatMessage[] }>(file, (d) => !!d && typeof d === 'object' && Array.isArray(d.messages));
     const messages = r.value?.messages ?? [];
@@ -683,9 +782,14 @@ export class App {
       checkpoints: proj.checkpoints,
       canAsk: (profile) => profile.driver !== 'api' && !!this.bridge,
       onEvent: (ev: RoomEvent) => {
-        if (ev.type === 'agent-log') this.pushLog(ev.agentId, ev.line);
+        if (ev.type === 'agent-log') {
+          this.log?.agent(ev.agentId, ev.line);
+          ev = { ...ev, line: ev.line.slice(0, 500) };
+          this.pushLog(ev.agentId, ev.line);
+        }
         this.broadcast({ type: 'room', ev });
       },
+      note: (kind, text) => this.log?.add(kind, text, 600),
       persist: (d) => this.persistSession(proj, sessionId, d),
       releaseFolder: (dir) => this.ptys.closeWithin(dir),
       instructions: (profile) => this.instructionsFor(profile),
@@ -703,21 +807,21 @@ export class App {
     this.saveProjectData();
   }
 
-  /** AgentIDE's own MCP server for one agent's session (ask_agent, list_agents). */
+  /** Ai-De's own MCP server for one agent's session (ask_agent, list_agents). */
   private bridgeServers(profile: AgentProfile): any[] {
     const b = this.bridge;
     if (!b || !existsSync(b.script)) return [];
     const rt = nodeRuntime();
     const env = [
       ...Object.entries(rt.env).map(([name, value]) => ({ name, value })),
-      { name: 'AGENTIDE_BRIDGE_URL', value: b.url },
-      { name: 'AGENTIDE_BRIDGE_TOKEN', value: b.token },
-      { name: 'AGENTIDE_AGENT', value: profile.id },
+      { name: 'AI_DE_BRIDGE_URL', value: b.url },
+      { name: 'AI_DE_BRIDGE_TOKEN', value: b.token },
+      { name: 'AI_DE_AGENT', value: profile.id },
     ];
     return [{ name: BRIDGE_SERVER, command: rt.file, args: [b.script], env }];
   }
 
-  /** A call from an agent's AgentIDE MCP server. */
+  /** A call from an agent's Ai-De MCP server. */
   async bridgeCall(tool: string, agentId: string, args: any, signal: AbortSignal): Promise<string> {
     const room = this.room;
     if (!room) throw new Error('열린 대화방이 없어');
@@ -729,11 +833,7 @@ export class App {
   /** Saves a room's state into the project it was opened for, never into whichever project is open now. */
   private persistSession(proj: OpenProject, sessionId: string, d: { settings: RoomSettings; messages: ChatMessage[]; tasks: TaskInfo[] }): void {
     if (this.project !== proj) return;
-    try {
-      writeFileAtomic(this.sessionFile(sessionId, proj.hash), JSON.stringify({ messages: d.messages }));
-    } catch {
-      /* disk full or locked */
-    }
+    this.saveRoomFile(this.sessionFile(sessionId, proj.hash), JSON.stringify({ messages: d.messages }));
     proj.data.settings = d.settings;
     proj.data.tasks = d.tasks;
     const meta = proj.data.sessions.find((x) => x.id === sessionId);
@@ -765,10 +865,12 @@ export class App {
     this.broadcast({ type: 'state', state: this.state() });
   }
 
-  async newSession(): Promise<void> {
-    if (!this.project) throw new Error('먼저 프로젝트 폴더를 열어 주세요');
-    this.assertIdle();
-    await this.switchTo(this.addSession().id);
+  newSession(): Promise<void> {
+    return this.inTurn(async () => {
+      if (!this.project) throw new Error('먼저 프로젝트 폴더를 열어 주세요');
+      this.assertIdle();
+      await this.switchTo(this.addSession().id);
+    });
   }
 
   private sessionMessages(id: string): ChatMessage[] {
@@ -796,8 +898,10 @@ export class App {
       const tags = [m.taskId ? `작업 #${m.taskId}` : '', m.review ? `@${m.review.authorId}의 변경 리뷰` : '', m.askedBy ? `@${m.askedBy}의 질문에 답` : '', m.kind === 'error' ? '오류' : ''].filter(Boolean);
       lines.push(`### ${who(m.author)} · ${when(m.ts)}${tags.length ? ` · ${tags.join(' · ')}` : ''}`, '');
       if (m.question) lines.push(`> 질문: ${m.question.replace(/\n/g, ' ')}`, '');
+      if (m.reply) lines.push(`> ${who(m.reply.author)}에게 답장: ${m.reply.text.replace(/\s+/g, ' ')}`, '');
       if (m.plan?.length) lines.push(...m.plan.map((e) => `- [${e.status === 'completed' ? 'x' : ' '}] ${e.content}`), '');
-      lines.push(m.text, '');
+      lines.push(m.text || (m.reacted ? `${m.reacted.join(' ')} 로 반응했어요` : ''), '');
+      if (m.reactions?.length) lines.push(m.reactions.map((r) => `${r.emoji} ${r.by.map((x) => (x === 'user' ? '나' : (names.get(x) ?? x))).join(', ')}`).join(' · '), '');
       if (m.attachments?.length) lines.push(...m.attachments.map((a) => `*(첨부 이미지: ${a.name})*`), '');
       if (m.tools?.length) lines.push(`<details><summary>도구 ${m.tools.length}개</summary>`, '', ...m.tools.map((t) => `- ${t.title}${t.status === 'failed' ? ' (실패)' : ''}`), '', '</details>', '');
       if (m.files?.changes?.length) lines.push(`*바뀐 파일: ${m.files.changes.map((c) => `\`${c.path}\``).join(', ')}*`, '');
@@ -838,19 +942,21 @@ export class App {
         transcript,
     );
     if (!summary.trim()) throw new Error('요약이 비어 있어요');
-    // A scheduled or manually started task may have claimed the room during the model call.
-    // Store the summary before switching, so even a failed switch leaves a usable conversation.
+    // A scheduled or manual task may have started during the model call. Save the continuation before
+    // trying to switch, so the answer remains available even when the current room has to stay open.
     if (this.project !== proj || this.room !== room) throw new Error('요약 중 프로젝트나 대화가 바뀌었어요.');
     const meta = this.addSession({
       title: `${oldTitle.replace(/( \(이어서\))+$/, '')} (이어서)`.slice(0, 80),
       text: `[이전 대화 요약: ${oldTitle}]\n\n${summary.trim()}`,
     });
     this.broadcast({ type: 'sessions', sessions: this.sessionsState() });
-    if (room.isBusy()) {
-      this.warn(`요약을 새 대화 「${meta.title}」에 저장했어요. 진행 중인 작업이 끝나면 대화 목록에서 열어 주세요.`);
-      return;
-    }
-    await this.switchTo(meta.id);
+    await this.inTurn(async () => {
+      if (this.room !== room || room.isBusy()) {
+        this.warn(`요약을 새 대화 「${meta.title}」에 저장했어요. 나중에 대화 목록에서 열어 주세요.`);
+        return;
+      }
+      await this.switchTo(meta.id);
+    });
   }
 
   /** Messages of this project's conversations that contain the words, newest conversation first. */
@@ -877,13 +983,15 @@ export class App {
     return out;
   }
 
-  async switchSession(id: string): Promise<void> {
-    const proj = this.project;
-    if (!proj) throw new Error('먼저 프로젝트 폴더를 열어 주세요');
-    if (!proj.data.sessions.some((x) => x.id === id)) throw new Error('없는 대화예요');
-    if (proj.data.activeSession === id) return;
-    this.assertIdle();
-    await this.switchTo(id);
+  switchSession(id: string): Promise<void> {
+    return this.inTurn(async () => {
+      const proj = this.project;
+      if (!proj) throw new Error('먼저 프로젝트 폴더를 열어 주세요');
+      if (!proj.data.sessions.some((x) => x.id === id)) throw new Error('없는 대화예요');
+      if (proj.data.activeSession === id) return;
+      this.assertIdle();
+      await this.switchTo(id);
+    });
   }
 
   renameSession(id: string, title: string): void {
@@ -897,7 +1005,11 @@ export class App {
     this.broadcast({ type: 'sessions', sessions: this.sessionsState() });
   }
 
-  async deleteSession(id: string): Promise<void> {
+  deleteSession(id: string): Promise<void> {
+    return this.inTurn(() => this.deleteSessionNow(id));
+  }
+
+  private async deleteSessionNow(id: string): Promise<void> {
     const proj = this.project;
     if (!proj) throw new Error('먼저 프로젝트 폴더를 열어 주세요');
     const idx = proj.data.sessions.findIndex((x) => x.id === id);
@@ -1065,7 +1177,7 @@ export class App {
 
   async removePlugin(key: string): Promise<void> {
     const p = this.findPlugin(key);
-    if (p.scope !== 'global') throw new Error('프로젝트 플러그인은 프로젝트 폴더의 .agentide/plugins 에서 지워 주세요. 여기서는 끌 수만 있어요.');
+    if (p.scope !== 'global') throw new Error('프로젝트 플러그인은 프로젝트 폴더의 .ai-de/plugins 에서 지워 주세요. 여기서는 끌 수만 있어요.');
     await this.recycle(p.dir);
     if (this.config.plugins) delete this.config.plugins[key];
     if (this.config.pluginApprovals) delete this.config.pluginApprovals[key];
@@ -1097,18 +1209,18 @@ export class App {
     return { dir };
   }
 
-  openPluginDir(scope: 'global' | 'project'): void {
+  openPluginDir(scope: 'global' | 'project'): Promise<void> {
     let dir = this.pluginDir;
     if (scope === 'project') {
       if (!this.project) throw new Error('먼저 프로젝트 폴더를 열어 주세요');
-      dir = path.join(this.project.dir, '.agentide', 'plugins');
+      dir = path.join(this.project.dir, '.ai-de', 'plugins');
       mkdirSync(dir, { recursive: true });
     }
-    spawn(programPath('explorer.exe'), [dir], { detached: true, stdio: 'ignore' }).unref();
+    return startApart(programPath('explorer.exe'), [dir]);
   }
 
   /** Posts a user message, expanding a plugin command like "/review src" first. */
-  post(text: string, ids: string[] = []): void {
+  post(text: string, ids: string[] = [], replyTo?: string): void {
     const room = this.requireRoom();
     if (this.summarizing) throw new Error('대화를 요약하는 중이에요. 끝나거나 ■ 중단한 뒤에 보내 주세요.');
     const atts: Attachment[] = [];
@@ -1120,7 +1232,7 @@ export class App {
       atts.push({ id, name: String(a.name ?? id).slice(0, 120), mime: f.mime, size: statSync(f.file).size });
     }
     const ex = expandCommand(text, this.plugins, room.projectDir);
-    room.postUser(ex ? `[/${ex.command}] ${ex.text}` : text, atts);
+    room.postUser(ex ? `[/${ex.command}] ${ex.text}` : text, atts, replyTo);
   }
 
   saveInstructions(patch: { global?: string; project?: string }): void {
@@ -1149,7 +1261,8 @@ export class App {
 
   // ---------------------------------------------------------------- agents & settings
 
-  async saveProfiles(profiles: AgentProfile[]): Promise<void> {
+  /** `key`: an API key typed with them. It is saved first: a new address must never be used with the old key. */
+  async saveProfiles(profiles: AgentProfile[], key?: { name: string; value: string }): Promise<void> {
     const ids = new Set<string>();
     for (const p of profiles) {
       if (!ID_RE.test(p.id)) throw new Error(`호출 이름 "${p.id}"은 영어 소문자, 숫자, -, _ 로만 32자 이내여야 해요`);
@@ -1159,6 +1272,13 @@ export class App {
       if (p.driver === 'acp' && !p.command?.trim()) throw new Error(`${p.name}: 실행 명령이 비어 있어요`);
     }
     this.room?.checkProfiles(profiles);
+    if (key) {
+      await this.secrets.set(key.name, key.value).catch((e: any) => {
+        throw new Error(`API 키를 저장하지 못해서 에이전트 설정도 바꾸지 않았어요: ${e?.message ?? e}`);
+      });
+      // Saving the key took a moment: a turn may have started.
+      this.room?.checkProfiles(profiles);
+    }
     this.config.profiles = profiles;
     this.saveConfig();
     await this.room?.updateProfiles(profiles);
@@ -1167,9 +1287,9 @@ export class App {
 
   private registry?: { at: number; src: string; list: RegistryEntry[] };
 
-  /** The ACP registry's agents (fetched at most every 10 minutes). AGENTIDE_ACP_REGISTRY may name a local file instead. */
+  /** The ACP registry's agents (fetched at most every 10 minutes). AI_DE_ACP_REGISTRY may name a local file instead. */
   async acpRegistry(force = false): Promise<RegistryEntry[]> {
-    const src = process.env.AGENTIDE_ACP_REGISTRY || REGISTRY_URL;
+    const src = process.env.AI_DE_ACP_REGISTRY || REGISTRY_URL;
     if (!force && this.registry && this.registry.src === src && Date.now() - this.registry.at < 600000) return this.registry.list;
     let body: string;
     if (/^https:\/\//.test(src)) {
@@ -1207,9 +1327,25 @@ export class App {
   /** A summary is being written for a new conversation (see summarizeToNew). */
   private summarizing = false;
 
+  /** Looks again at which agent programs are on this PC: the user may have installed or updated one outside the app. */
+  async lookTools(): Promise<void> {
+    this.broadcast({ type: 'tools', tools: await this.tools.look() });
+  }
+
+  /** The login command of an agent program that has one of its own (Grok Build, Kimi Code). */
+  private ownLogin(profile: AgentProfile): { name: string; args: string[] } | undefined {
+    const t = Object.hasOwn(TOOL_COMMANDS, profile.command ?? '') ? TOOLS[TOOL_COMMANDS[profile.command!].id] : undefined;
+    return t?.login && { name: t.name, args: t.login };
+  }
+
   /** How an ACP agent can log in, as it lists it at initialize; no session, no prompt. */
-  async agentLoginInfo(raw: any) {
+  async agentLoginInfo(raw: any): Promise<{ agent: string; methods: LoginMethod[]; status?: 'authenticated' | 'unauthenticated'; account?: string }> {
     const profile = this.acpProfile(raw);
+    const own = this.ownLogin(profile);
+    if (own) {
+      resolveCommand(profile.command!); // says so when it isn't installed
+      return { agent: own.name, methods: [{ id: 'own-login', name: `${own.name} 로그인`, description: '', kind: 'terminal' }] };
+    }
     const driver = new AcpDriver(profile, this.checkDir(), () => undefined);
     try {
       return await withTimeout(driver.loginInfo(), CHECK_LIMIT_MS, `${CHECK_LIMIT_MS / 1000}초 안에 시작하지 못했어요`);
@@ -1222,11 +1358,20 @@ export class App {
    * Logs an ACP agent in with one of the methods it listed. A terminal method runs its command in a terminal of this
    * project (the agent's own login asks and answers there); any other is the agent's authenticate, which may open the
    * browser and waits until the login ends. The app never sees a password or token. Only a terminal login needs an
-   * open project (its terminal opens there).
+   * open project (its terminal opens there). `loginId` lets cancelCheck stop it.
    */
-  async agentLogin(raw: any, methodId: string): Promise<{ terminal?: string; notYet?: string }> {
+  async agentLogin(raw: any, methodId: string, loginId = ''): Promise<{ terminal?: string; notYet?: string }> {
     const profile = this.acpProfile(raw);
+    const own = methodId === 'own-login' ? this.ownLogin(profile) : undefined;
+    if (own) {
+      const room = this.requireRoom();
+      const c = resolveCommand(profile.command!, own.args);
+      const t = await this.ptys.open(room.projectDir, 'powershell', 100, 28, { label: `${profile.name} 로그인`, command: psCall(c.file, c.args), env: profile.env });
+      return { terminal: t.id };
+    }
     const driver = new AcpDriver(profile, this.checkDir(), () => undefined);
+    // Stopped: the agent goes, and what was waiting for it ends.
+    if (loginId) this.checks.set(loginId, () => void driver.dispose());
     try {
       const info = await withTimeout(driver.loginInfo(), CHECK_LIMIT_MS, `${CHECK_LIMIT_MS / 1000}초 안에 시작하지 못했어요`);
       const m = info.methods.find((x) => x.id === methodId);
@@ -1248,6 +1393,7 @@ export class App {
       }
       return {};
     } finally {
+      if (loginId) this.checks.delete(loginId);
       await driver.dispose();
     }
   }
@@ -1258,7 +1404,7 @@ export class App {
   }
 
   private checkDir(): string {
-    const dir = path.join(os.tmpdir(), 'agentide-check');
+    const dir = path.join(os.tmpdir(), 'ai-de-check');
     mkdirSync(dir, { recursive: true });
     return dir;
   }
@@ -1282,16 +1428,17 @@ export class App {
         const ac = new AbortController();
         stopped.catch(() => ac.abort());
         const ref = profile.apiKeyRef?.trim();
+        this.log?.learn(apiKey);
         const key = !ref ? undefined : ref.startsWith('env:') ? process.env[ref.slice(4)] : apiKey || (await this.secrets.get(ref));
         const ids = await Promise.race([listApiModels(profile, key, ac.signal), stopped]);
         const models = ids.map((id) => ({ id, name: id }));
         this.rememberModels(profile.id, models);
         return { agent: profile.apiFormat === 'anthropic' ? 'Anthropic API' : 'OpenAI 호환 API', models, modes: [], images: profile.sendImages ?? profile.apiFormat === 'anthropic', modelFound: want ? ids.includes(want) : undefined, ms: Date.now() - started };
       }
-      const dir = path.join(os.tmpdir(), 'agentide-check');
+      const dir = path.join(os.tmpdir(), 'ai-de-check');
       mkdirSync(dir, { recursive: true });
       const lines: string[] = [];
-      const driver = new AcpDriver(profile, dir, (l) => lines.push(l));
+      const driver = new AcpDriver(profile, dir, (l) => lines.push(l.slice(0, 500)));
       try {
         await Promise.race([driver.start(), stopped]);
         const info = driver.describe();
@@ -1323,12 +1470,16 @@ export class App {
     this.broadcast({ type: 'state', state: this.state() });
   }
 
-  async resetProfiles(): Promise<void> {
-    await this.saveProfiles(structuredClone(DEFAULT_PROFILES));
-  }
-
   updateSettings(patch: Partial<RoomSettings>): RoomSettings {
     return this.requireRoom().updateSettings(patch);
+  }
+
+  /** What a problem report says about the settings and the open project: kinds and counts, no names or texts. */
+  reportFacts() {
+    const room = this.room?.snapshot();
+    const tasks: Record<string, number> = {};
+    for (const t of room?.tasks ?? []) tasks[t.status] = (tasks[t.status] ?? 0) + 1;
+    return { profiles: this.config.profiles, settings: room?.settings, tasks, projects: [...new Set([...(this.room ? [this.room.projectDir] : []), ...(this.config.recentProjects ?? [])])] };
   }
 
   private pushLog(agentId: string, line: string): void {
@@ -1381,10 +1532,10 @@ export class App {
     return this.readAt(this.taskPath(id, rel).abs);
   }
 
-  taskReveal(id: string, rel: string): void {
+  taskReveal(id: string, rel: string): Promise<void> {
     const { abs, root } = this.taskPath(id, rel);
-    if (abs === root) spawn(programPath('explorer.exe'), [abs], { detached: true, stdio: 'ignore' }).unref();
-    else spawn(programPath('explorer.exe'), [`/select,"${abs}"`], { detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).unref();
+    if (abs === root) return startApart(programPath('explorer.exe'), [abs]);
+    return startApart(programPath('explorer.exe'), [`/select,"${abs}"`], { windowsVerbatimArguments: true });
   }
 
   private projectPath(rel: string | undefined): string {
@@ -1404,7 +1555,7 @@ export class App {
   async listFiles(): Promise<{ files: string[]; capped: boolean }> {
     const room = this.requireRoom();
     const LIMIT = 20000;
-    const r = await run('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], room.projectDir, 30000);
+    const r = await G.git(room.projectDir, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], 30000);
     if (r.code === 0) {
       const files = [...new Set(r.stdout.split('\0').filter(Boolean))];
       return { files: files.slice(0, LIMIT), capped: files.length > LIMIT };
@@ -1463,7 +1614,7 @@ export class App {
       const body = buf.subarray(bom ? 3 : 0);
       // A cut file may end inside a character, so only a whole file is checked (cut files are read-only anyway).
       const legacy = !binary && !truncated && !isUtf8(body);
-      const text = binary ? '' : legacy ? decodeLegacy(body) : body.toString('utf8');
+      const text = binary ? '' : legacy ? decodeCp949(body) : body.toString('utf8');
       // Editors work in LF; remember the file's line ending so saving doesn't rewrite every line.
       const crlf = (text.match(/\r\n/g) ?? []).length;
       const lf = (text.match(/\n/g) ?? []).length - crlf;
@@ -1490,6 +1641,10 @@ export class App {
     text: string,
     opts: { baseMtime?: number; eol?: 'crlf' | 'lf'; bom?: boolean },
   ): Promise<{ mtimeMs: number; size: number }> {
+    return this.requireRoom().changeFiles(() => this.writeFileNow(rel, text, opts));
+  }
+
+  private async writeFileNow(rel: string, text: string, opts: { baseMtime?: number; eol?: 'crlf' | 'lf'; bom?: boolean }): Promise<{ mtimeMs: number; size: number }> {
     const abs = this.editablePath(rel);
     const st = await fsp.stat(abs).catch(() => null);
     if (!st) throw new Error('파일이 없어요. 다른 곳에서 지웠거나 이름이 바뀌었을 수 있어요.');
@@ -1545,12 +1700,12 @@ export class App {
     const fn = st.isDirectory() ? 'DeleteDirectory' : 'DeleteFile';
     const script =
       'Add-Type -AssemblyName Microsoft.VisualBasic; ' +
-      '$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AGENTIDE_DEL)); ' +
+      '$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AI_DE_DEL)); ' +
       `[Microsoft.VisualBasic.FileIO.FileSystem]::${fn}($p, 'OnlyErrorDialogs', 'SendToRecycleBin')`;
     await new Promise<void>((resolve, reject) => {
       const child = spawn(programPath('powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', script], {
         windowsHide: true,
-        env: { ...process.env, AGENTIDE_DEL: Buffer.from(abs, 'utf8').toString('base64') },
+        env: { ...process.env, AI_DE_DEL: Buffer.from(abs, 'utf8').toString('base64') },
       });
       let err = '';
       child.stderr.on('data', (d) => (err += d.toString()));
@@ -1559,38 +1714,47 @@ export class App {
     });
   }
 
-  reveal(rel: string): void {
+  reveal(rel: string): Promise<void> {
     const abs = this.projectPath(rel);
     // Explorer reads /select,"path" only with the quotes after the comma: Node would quote the whole argument when the
     // path has a space, and Explorer then opens Documents instead.
-    spawn(programPath('explorer.exe'), [`/select,"${abs}"`], { detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).unref();
+    return startApart(programPath('explorer.exe'), [`/select,"${abs}"`], { windowsVerbatimArguments: true });
   }
 
-  openInCode(rel: string): boolean {
+  async openInCode(rel: string): Promise<boolean> {
     const abs = this.projectPath(rel);
     const code = which('code');
     if (!code) {
-      this.reveal(rel);
+      await this.reveal(rel);
       return false;
     }
     // code.cmd needs a shell; quote the path for cmd.exe.
-    spawn(`"${code}"`, ['-g', `"${abs}"`], { shell: true, detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    await startApart(`"${code}"`, ['-g', `"${abs}"`], { shell: true, windowsHide: true });
     return true;
   }
 
   async gitDiff(): Promise<{ diff: string; status: string; isRepo: boolean }> {
-    const room = this.requireRoom();
-    const isRepo = await G.isGitRepo(room.projectDir);
-    if (!isRepo) return { diff: '', status: '', isRepo };
-    return { ...(await G.workingDiff(room.projectDir)), isRepo };
+    return G.workingDiff(this.requireRoom().projectDir);
   }
 
   // ---------------------------------------------------------------- terminal (non-interactive command runner)
 
   // ---------------------------------------------------------------- git workflow
 
+  /** The header and the changes tab ask at the same moment: one look answers both. Only one that hasn't begun: what it sees is never older than the question. */
+  private nextStatus?: { dir: string; run: ReturnType<typeof gitStatus> };
   gitStatus() {
-    return gitStatus(this.requireRoom().projectDir);
+    const dir = this.requireRoom().projectDir;
+    if (this.nextStatus?.dir === dir) return this.nextStatus.run;
+    const next = {
+      dir,
+      run: new Promise((r) => setTimeout(r, 20)).then(() => {
+        if (this.nextStatus === next) this.nextStatus = undefined;
+        return gitStatus(dir);
+      }),
+    };
+    this.nextStatus = next;
+    return next.run;
   }
 
   /** Git changes the files agents work on: not while a turn runs. */
@@ -1677,9 +1841,9 @@ export class App {
     const send = (d: Buffer) => this.broadcast({ type: 'term', id, data: d.toString('utf8') });
     child.stdout.on('data', send);
     child.stderr.on('data', send);
-    child.on('close', (code) => {
+    onEnded(child, (code, left) => {
       this.terms.delete(id);
-      this.broadcast({ type: 'term', id, data: '', done: true, code });
+      this.broadcast({ type: 'term', id, data: left ? '\n(이 명령이 켠 프로그램은 계속 돌고 있어요. 그 출력은 여기에 더 나오지 않아요)\n' : '', done: true, code });
     });
     child.on('error', (e) => this.broadcast({ type: 'term', id, data: `실행 실패: ${e.message}\n`, done: true, code: -1 }));
     return id;
@@ -1695,10 +1859,24 @@ export class App {
     return !!this.room?.isBusy();
   }
 
+  /** The user's own commands a restart would end: in a terminal, or in the command tab. */
+  async userCommands(): Promise<string[]> {
+    const names = (await this.ptys.running()).map((t) => t.title);
+    return this.terms.size ? [...names, `명령 탭 (${this.terms.size}개)`] : names;
+  }
+
+  /** What stops when the app ends, for the question before its last window closes. */
+  async work(): Promise<string[]> {
+    const commands = await this.userCommands();
+    return [...(this.busy() ? ['에이전트의 응답이나 작업'] : []), ...(commands.length ? [`터미널 명령(${commands.join(', ')})`] : [])];
+  }
+
   async shutdown(): Promise<void> {
-    await this.ptys.closeAll();
+    await Promise.all([this.ptys.closeAll(), this.tools.closeAll(), this.github.cancel()]);
     for (const [, c] of this.terms) await killTree(c.pid);
     this.terms.clear();
+    clearInterval(this.tidying);
+    await this.project?.checkpoints.stopCleaning();
     await this.room?.dispose();
   }
 }

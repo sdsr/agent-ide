@@ -16,7 +16,7 @@ function check(ok: boolean, what: string, detail = ''): void {
   if (!ok) failures++;
 }
 
-const base = path.join(os.tmpdir(), 'agentide-server-test');
+const base = path.join(os.tmpdir(), 'ai-de-server-test');
 rmSync(base, { recursive: true, force: true });
 const data = path.join(base, 'data');
 const proj = path.join(base, 'proj');
@@ -39,7 +39,7 @@ writeFileSync(path.join(wt, 'a.txt'), '작업 파일\n');
 writeFileSync(path.join(base, 'outside', 'secret.txt'), 'outside\n');
 if (process.platform === 'win32') execFileSync('cmd.exe', ['/d', '/c', 'mklink', '/J', path.join(wt, 'link'), path.join(base, 'outside')], { stdio: 'ignore' });
 const projHash = createHash('sha1').update(path.resolve(proj).toLowerCase()).digest('hex').slice(0, 16);
-const task = (id: string, status: string, worktree: string) => ({ id, agentId: 'claude', title: id, status, branch: `agentide/claude-${id}`, worktree, baseCommit: 'x', createdAt: 1, createdBy: 'user', description: id });
+const task = (id: string, status: string, worktree: string) => ({ id, agentId: 'claude', title: id, status, branch: `ai-de/claude-${id}`, worktree, baseCommit: 'x', createdAt: 1, createdBy: 'user', description: id });
 mkdirSync(path.join(data, 'rooms', projHash), { recursive: true });
 writeFileSync(path.join(data, 'rooms', projHash, 'project.json'), JSON.stringify({ projectDir: proj, sessions: [], tasks: [task('t1', 'done', wt), task('t2', 'merged', path.join(base, 'wt', 't2'))] }));
 
@@ -68,7 +68,7 @@ writeFileSync(
 
 const child = spawn(process.execPath, ['dist/server.js', '--no-open', '--keep-alive', '--port', '0', '--project', proj], {
   cwd: path.resolve(import.meta.dirname, '..'),
-  env: { ...startEnv, AGENTIDE_DATA_DIR: data, GIT_CONFIG_GLOBAL: gitGlobal, AGENTIDE_ACP_REGISTRY: registryFile },
+  env: { ...startEnv, AI_DE_DATA_DIR: data, GIT_CONFIG_GLOBAL: gitGlobal, AI_DE_ACP_REGISTRY: registryFile, AI_DE_TEST_KEY: 'fixture-env' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let log = '';
@@ -89,7 +89,7 @@ const { port, token } = JSON.parse(readFileSync(info, 'utf8')) as { port: number
 
 function req(method: string, p: string, body?: unknown): Promise<{ status: number; body: string }> {
   return new Promise((resolve) => {
-    const headers: Record<string, string> = body === undefined ? {} : { 'content-type': 'application/json', 'x-agentide-token': token };
+    const headers: Record<string, string> = body === undefined ? {} : { 'content-type': 'application/json', 'x-ai-de-token': token };
     const r = http.request({ host: '127.0.0.1', port, method, path: p, headers, agent: false }, (res) => {
       let s = '';
       res.on('data', (d) => (s += d));
@@ -100,6 +100,68 @@ function req(method: string, p: string, body?: unknown): Promise<{ status: numbe
   });
 }
 const api = async (action: string, body: Record<string, unknown>) => JSON.parse((await req('POST', `/api/${action}`, body)).body);
+/** Two starts on one settings folder: `gap` ms apart, or the second one while the first is closing. */
+async function startedTwice(gap: number | 'closing') {
+  const dir = path.join(base, 'twice', String(gap));
+  const work = path.join(dir, 'proj');
+  mkdirSync(work, { recursive: true });
+  // An agent that never answers (no AI), so that closing takes a few seconds.
+  const fake = { id: 'fake', name: 'Fake', driver: 'acp', role: 'reviewer', color: '#888', enabled: true, command: process.execPath, args: [path.resolve(import.meta.dirname, 'fake-acp.mjs'), 'hang'] };
+  writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ profiles: [fake] }));
+  let said = '';
+  const start = (...args: string[]) => {
+    const p = spawn(process.execPath, ['dist/server.js', '--no-open', '--port', '0', ...args], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...startEnv, AI_DE_DATA_DIR: dir, GIT_CONFIG_GLOBAL: gitGlobal },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    p.stdout.on('data', (d) => (said += d));
+    return { p, ended: new Promise<unknown>((r) => p.on('exit', r)) };
+  };
+  const lock = (): { pid: number; port: number; token: string } | undefined => {
+    try {
+      return JSON.parse(readFileSync(path.join(dir, 'server.json'), 'utf8'));
+    } catch {
+      return undefined;
+    }
+  };
+  type Answer = { ok?: boolean; result?: any };
+  const call = (l: { port: number; token: string }, action: string, body = {}): Promise<Answer> =>
+    fetch(`http://127.0.0.1:${l.port}/api/${action}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-ai-de-token': l.token }, body: JSON.stringify(body) }).then(
+      (r) => r.json() as Promise<Answer>,
+      () => ({ ok: false }),
+    );
+  const a = gap === 'closing' ? start('--project', work) : start('--keep-alive');
+  let answered = false;
+  if (gap === 'closing') {
+    for (let i = 0; i < 150 && !lock(); i++) await sleep(100);
+    const first = lock()!;
+    for (let i = 0; i < 150 && !(await call(first, 'state')).result?.room; i++) await sleep(100);
+    // A window connects, the agent starts, the window goes: the server closes 20 s later.
+    const window = new AbortController();
+    await fetch(`http://127.0.0.1:${first.port}/api/events?t=${first.token}`, { signal: window.signal });
+    await call(first, 'room.post', { text: '@fake 안녕' });
+    await sleep(1500);
+    window.abort();
+    for (let i = 0; i < 600 && !said.includes('종료해요'); i++) await sleep(50);
+    answered = (await call(first, 'ping')).ok === true;
+  } else await sleep(gap);
+  const b = start('--keep-alive');
+  // The one that is not needed ends by itself.
+  const over = await Promise.race([a.ended.then(() => 'a'), b.ended.then(() => 'b'), sleep(25000).then(() => 'none')]);
+  const left = over === 'a' ? b : a;
+  for (let i = 0; i < 150 && lock()?.pid !== left.p.pid && left.p.exitCode === null; i++) await sleep(100);
+  const l = lock();
+  const alive = l?.pid === left.p.pid && (await call(l!, 'ping')).ok === true;
+  for (const x of [a, b]) x.p.kill();
+  await Promise.all([a.ended, b.ended]);
+  // The other one says why it ended: it found this one.
+  return { gap, over, alive, answered, found: said.includes('이미 실행 중인') };
+}
+// Mostly waiting: it runs beside the rest.
+const closing = startedTwice('closing');
+closing.catch(() => undefined);
+
 // server.json is written before the start project has opened (a busy machine takes a while): wait for it.
 for (let i = 0; i < 150 && !(await api('state', {})).result?.room && exited === undefined; i++) await sleep(100);
 
@@ -127,7 +189,11 @@ try {
   const kept = bad.find((n) => n.startsWith('config.json.bad-'));
   check(!!kept && readFileSync(path.join(data, kept), 'utf8') === brokenConfig, 'the set-aside file keeps its bytes');
   check(st.result?.warnings?.length === 2, 'the window is told about both', JSON.stringify(st.result?.warnings));
-  check(JSON.parse(readFileSync(path.join(data, 'config.json'), 'utf8')).profiles.length > 0, 'a fresh config.json is written whole');
+  check(JSON.stringify(JSON.parse(readFileSync(path.join(data, 'config.json'), 'utf8')).profiles) === '[]', 'a fresh config.json is written whole, with no AI until one is connected');
+  // Whether the makers' programs are on this PC is as it is; the app has no copies of its own here.
+  check(Object.keys(st.result?.tools ?? {}).sort().join() === 'agy,claude,codex,grok,kimi,qwen' && Object.values<any>(st.result.tools).every((t) => typeof t.cli === 'boolean' && !t.app) && st.result.installs?.length === 0, 'the window learns which agent programs are here', JSON.stringify(st.result?.tools));
+  const evil = await api('tools.install', { tool: '../evil' });
+  check(!evil.ok && !existsSync(path.join(data, 'tools')), 'a program that is not on the list is not installed', evil.error);
   const dismissed = await api('warnings.dismiss', {});
   check(dismissed.ok && (await api('state', {})).result.warnings.length === 0, 'the warning can be dismissed');
 
@@ -137,11 +203,11 @@ try {
   const uw = await api('fs.write', { rel: 'utf8.txt', text: '한글 수정\n', eol: 'lf', baseMtime: u.result.mtimeMs });
   check(uw.ok && readFileSync(path.join(proj, 'utf8.txt'), 'utf8') === '한글 수정\n', 'a UTF-8 file saves', uw.error ?? '');
 
-  // A stale form value must not become the credential for a keyless endpoint.
+  // The connection checker must choose the key according to the current profile, even with a stale form value.
   {
-    const auth: (string | undefined)[] = [];
+    const headers: (string | undefined)[] = [];
     const models = http.createServer((request, response) => {
-      auth.push(request.headers.authorization);
+      headers.push(request.headers.authorization);
       response.end(JSON.stringify({ data: [{ id: 'fixture' }] }));
     });
     models.listen(0, '127.0.0.1');
@@ -150,11 +216,14 @@ try {
       const addr = models.address();
       if (!addr || typeof addr === 'string') throw new Error('expected a local model endpoint');
       const profile = { id: 'fixture', driver: 'api', apiFormat: 'openai', baseUrl: `http://127.0.0.1:${addr.port}/v1` };
-      const probe = (apiKeyRef: string) => api('agents.check', { profile: { ...profile, apiKeyRef }, apiKey: 'dummy-value' });
-      const local = await probe('');
-      const keyed = await probe('fixture-key');
-      check(local.ok && auth.length === 2 && auth[0] === undefined, 'keyless model check ignores a stale temporary API key');
-      check(keyed.ok && auth[1] === 'Bearer dummy-value', 'a keyed model check still uses the entered value');
+      const probe = async (apiKeyRef: string, expected: string | undefined) => {
+        const count = headers.length;
+        const result = await api('agents.check', { profile: { ...profile, apiKeyRef }, apiKey: 'fixture-input' });
+        return result.ok && headers.length === count + 1 && headers[count] === expected;
+      };
+      check(await probe('', undefined), 'a keyless profile ignores a stale API key');
+      check(await probe('env:AI_DE_TEST_KEY', 'Bearer fixture-env'), 'an environment key takes precedence over stale input');
+      check(await probe('fixture-key', 'Bearer fixture-input'), 'a named API key can still be tested before saving it');
     } finally {
       models.close();
     }
@@ -187,7 +256,7 @@ try {
     check(term.result.cwd === wt && term.result.taskId === 't1' && /작업 #t1/.test(term.result.title), "a task's terminal opens in its folder", JSON.stringify(term.result));
     await api('pty.close', { id: term.result.id });
     // The dev command is written like the task's other commands: PowerShell, with the task's variables.
-    await api('room.settings', { patch: { hooks: { copy: [], setup: '', check: '', postMerge: '', dev: 'Write-Output "dev-$($env:AGENTIDE_TASK_ID)-$(Split-Path -Leaf $env:AGENTIDE_TASK_DIR)"' } } });
+    await api('room.settings', { patch: { hooks: { copy: [], setup: '', check: '', postMerge: '', dev: 'Write-Output "dev-$($env:AI_DE_TASK_ID)-$(Split-Path -Leaf $env:AI_DE_TASK_DIR)"' } } });
     const dev = await api('pty.open', { shell: 'cmd', cols: 80, rows: 24, taskId: 't1', dev: true });
     let devOut = '';
     for (let i = 0; i < 100 && dev.ok && !/dev-t1-t1/.test(devOut); i++) {
@@ -211,8 +280,62 @@ try {
     if (viaTerm.ok) await api('pty.close', { id: viaTerm.result.terminal });
   } else check(/터미널을 열 수 없어요/.test(term.error), "a task's terminal opens in its folder (or the computer has no terminal host)", term.error);
 
+  // 13. An action that takes long lets go of the window's connection: a number at once, told when it is there, given once.
+  {
+    const said: any[] = [];
+    const window = new AbortController();
+    const events = await fetch(`http://127.0.0.1:${port}/api/events?t=${token}`, { signal: window.signal });
+    void (async () => {
+      let rest = '';
+      for await (const part of events.body!.pipeThrough(new TextDecoderStream())) {
+        const lines = (rest + part).split('\n');
+        rest = lines.pop()!;
+        for (const l of lines) if (l.startsWith('data: ')) said.push(JSON.parse(l.slice(6)));
+      }
+    })().catch(() => undefined);
+    const ask = async (action: string, body: Record<string, unknown>) => {
+      const t = performance.now();
+      const r = await fetch(`http://127.0.0.1:${port}/api/${action}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-ai-de-token': token, 'x-ai-de-later': '1' }, body: JSON.stringify(body) });
+      return { ...((await r.json()) as any), ms: performance.now() - t };
+    };
+    const slow = (mode: string) => ({ profile: { id: `later-${mode}`, name: 'Fake', driver: 'acp', command: '$node', args: [path.resolve(import.meta.dirname, 'fake-acp.mjs'), mode] }, checkId: mode });
+    const quick = await ask('state', {});
+    const wrong = await ask('fs.read', { rel: 'no-such-file' });
+    check(quick.ok && !quick.later && !!quick.result.config && !wrong.ok && !!wrong.error && !wrong.later, 'a quick answer comes as it is', JSON.stringify([quick.later, wrong]));
+    const long = await ask('agents.check', slow('slowstart'));
+    const early = await ask('answer', { id: long.later });
+    check(typeof long.later === 'string' && long.result === undefined && early.ok && early.result.waiting === true, 'a slow one is a number first', JSON.stringify([long, early]));
+    for (let i = 0; i < 200 && !said.some((e) => e.type === 'answer' && e.id === long.later); i++) await sleep(100);
+    const note = said.find((e) => e.type === 'answer' && e.id === long.later);
+    const got = await ask('answer', { id: long.later });
+    const inner = got.ok ? JSON.parse(got.result.text) : undefined;
+    check(!!note && Object.keys(note).sort().join() === 'id,type' && inner?.ok === true && Array.isArray(inner.result.modes), 'the window is told when it is there, and fetches what it would have been', JSON.stringify([note, inner ?? got]).slice(0, 300));
+    const twice = await ask('answer', { id: long.later });
+    check(!twice.ok && /결과를 받지 못했어요/.test(twice.error), 'it is given once', JSON.stringify(twice));
+    const plain = await api('agents.check', slow('slowstart'));
+    check(plain.ok && Array.isArray(plain.result?.modes), 'who does not ask for that waits for the answer itself', JSON.stringify(plain).slice(0, 200));
+
+    // The command tab: over as its command ends, though a program it started runs on.
+    const leaves = path.join(base, 'left.mjs');
+    writeFileSync(leaves, "import { writeFileSync } from 'node:fs';\nwriteFileSync('left.pid', String(process.pid));\nsetTimeout(() => undefined, 60_000);\n");
+    const run = await api('term.run', { command: `Start-Process -NoNewWindow node -ArgumentList '"${leaves}"'; while (-not (Test-Path left.pid)) { Start-Sleep -Milliseconds 50 }; 'started'` });
+    const of = () => said.filter((e) => e.type === 'term' && e.id === run.result?.id);
+    for (let i = 0; i < 400 && !of().some((e) => e.done); i++) await sleep(100);
+    const text = of().map((e) => e.data).join('');
+    check(of().some((e) => e.done && e.code === 0) && /started/.test(text) && /계속 돌고 있어요/.test(text), 'a command in the command tab ends with its own program, not with the one it left running', JSON.stringify(text));
+    try {
+      process.kill(Number(readFileSync(path.join(proj, 'left.pid'), 'utf8')));
+    } catch {
+      /* gone already */
+    }
+    rmSync(path.join(proj, 'left.pid'), { force: true });
+    window.abort();
+  }
+
   // 8. Start setups: checked when saved; applying switches agents and room settings and opens terminals that type their
   // command; a second apply leaves those running terminals alone; the automatic one applies when the project opens.
+  // A new config has no agents: two are connected here (nothing is posted, so neither starts).
+  await api('agents.save', { profiles: DEFAULT_PROFILES });
   const ids: string[] = (await api('state', {})).result.config.profiles.map((p: any) => p.id);
   const noName = await api('setups.save', { setup: { name: ' ', terminals: [] } });
   const badUrl = await api('setups.save', { setup: { name: 'x', terminals: [], previewUrl: 'javascript:alert(1)' } });
@@ -375,9 +498,9 @@ try {
 
   // 9. Project plugins: on for the files the user approved; changed files (a pull, a branch switch) turn it off again.
   {
-    const pdir = path.join(proj, '.agentide', 'plugins', 'demo');
+    const pdir = path.join(proj, '.ai-de', 'plugins', 'demo');
     mkdirSync(pdir, { recursive: true });
-    writeFileSync(path.join(pdir, 'agentide-plugin.json'), JSON.stringify({ id: 'demo', name: 'Demo', instructions: 'v1' }));
+    writeFileSync(path.join(pdir, 'ai-de-plugin.json'), JSON.stringify({ id: 'demo', name: 'Demo', instructions: 'v1' }));
     await api('plugins.reload', {});
     const plug = async () => ((await api('state', {})).result.plugins as any[]).find((p) => p.scope === 'project' && p.key.endsWith(':demo'));
     const off = await plug();
@@ -395,9 +518,9 @@ try {
 
     // Changed while the project stays open (nobody presses reload): the next agent session starts without its MCP
     // server. The only agent is a fake one (scripts/fake-acp.mjs): no AI is asked.
-    const sdir = path.join(proj, '.agentide', 'plugins', 'srv');
+    const sdir = path.join(proj, '.ai-de', 'plugins', 'srv');
     mkdirSync(sdir, { recursive: true });
-    writeFileSync(path.join(sdir, 'agentide-plugin.json'), JSON.stringify({ id: 'srv', name: 'Srv', mcpServers: [{ name: 'srvmcp', command: '$node', args: ['${pluginDir}/server.js'] }] }));
+    writeFileSync(path.join(sdir, 'ai-de-plugin.json'), JSON.stringify({ id: 'srv', name: 'Srv', mcpServers: [{ name: 'srvmcp', command: '$node', args: ['${pluginDir}/server.js'] }] }));
     writeFileSync(path.join(sdir, 'server.js'), '// v1\n');
     await api('plugins.reload', {});
     const srv = async () => ((await api('state', {})).result.plugins as any[]).find((p) => p.scope === 'project' && p.key.endsWith(':srv'));
@@ -421,6 +544,14 @@ try {
       'a plugin changed while the project is open is turned off when an agent starts, and its MCP server is not given to it',
       JSON.stringify({ saved: saved.error, posted: posted.error, replied, stillOn, after: [after?.enabled, after?.changed], mcp: logs.includes('srvmcp') }),
     );
+    // A browser login the user gives up on ends at once, not after its four minutes.
+    const waiting = { ...fakeAgent, args: [fakeAgent.args[0], 'slowlogin'] };
+    const t0 = Date.now();
+    const login = api('agents.login', { profile: waiting, methodId: 'browser', loginId: 'give-up' });
+    await sleep(1500);
+    await api('agents.checkCancel', { checkId: 'give-up' });
+    const gaveUp = await login;
+    check(!gaveUp.ok && Date.now() - t0 < 15000, 'a login can be stopped while it waits for the browser', `${Date.now() - t0}ms ${gaveUp.error}`);
     // The fake agent goes (its process ends); the agents are as before.
     await api('agents.save', { profiles: realAgents });
   }
@@ -439,12 +570,48 @@ try {
     check(!existsSync(ran), "the project's own git.exe / powershell.exe / cmd.exe never ran instead of the real ones", existsSync(ran) ? readFileSync(ran, 'utf8').slice(0, 400) : '');
   }
 
+  // 11. The settings folder of the app's earlier name (up to 0.6.4) becomes the new one on the first start, but not while
+  // it holds task folders or a server runs from it.
+  const starts = ['moved', 'tasks', 'running'].map(async (kind) => {
+    const roaming = path.join(base, 'roaming', kind);
+    const old = path.join(roaming, 'agent-ide');
+    mkdirSync(path.join(old, 'worktrees', 'p1', ...(kind === 'tasks' ? ['t1'] : [])), { recursive: true });
+    writeFileSync(path.join(old, 'mark.txt'), kind);
+    // This test's own pid: alive, and no server on that port.
+    if (kind === 'running') writeFileSync(path.join(old, 'server.json'), JSON.stringify({ pid: process.pid, port: 1, token: 'x' }));
+    const { AI_DE_DATA_DIR: _, ...env } = startEnv;
+    const p = spawn(process.execPath, ['dist/server.js', '--no-open', '--keep-alive', '--port', '0'], { cwd: path.resolve(import.meta.dirname, '..'), env: { ...env, APPDATA: roaming, GIT_CONFIG_GLOBAL: gitGlobal }, stdio: 'ignore' });
+    const own = (d: string) => {
+      try {
+        return JSON.parse(readFileSync(path.join(roaming, d, 'server.json'), 'utf8')).pid === p.pid;
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; i < 150 && !own('Ai-De') && !own('agent-ide'); i++) await sleep(100);
+    const used = own('Ai-De') ? 'Ai-De' : own('agent-ide') ? 'agent-ide' : 'none';
+    const other = existsSync(path.join(roaming, used === 'Ai-De' ? 'agent-ide' : 'Ai-De'));
+    const mark = existsSync(path.join(roaming, used, 'mark.txt'));
+    p.kill();
+    await new Promise((r) => (p.exitCode === null && p.signalCode === null ? p.on('exit', r) : r(0)));
+    return { kind, used, other, mark };
+  });
+  for (const r of await Promise.all(starts)) {
+    const want = r.kind === 'moved' ? 'Ai-De' : 'agent-ide';
+    check(r.used === want && !r.other && r.mark, `settings under the earlier name (${r.kind}): the server uses ${want} with what was in it`, JSON.stringify(r));
+  }
+
+  // 12. The app started twice (a double-click on the taskbar), or again while it closes: one server on the settings folder.
+  for (const r of await Promise.all([startedTwice(0), startedTwice(150)])) check(r.over !== 'none' && r.found && r.alive, `started twice ${r.gap} ms apart: one server is left`, JSON.stringify(r));
+  const c = await closing;
+  check(c.over === 'a' && c.alive && !c.answered, 'started again while it closes: the closing one no longer answers, and a new one takes over', JSON.stringify(c));
+
   // 6. Release updates check the download against the release's SHA256.
   const hex = 'ab'.repeat(32);
   check(releaseSha256({ digest: `sha256:${hex.toUpperCase()}` }, '') === hex, "GitHub's asset digest is used");
   check(releaseSha256({}, `notes\n\nSHA256: \`${hex}\`\n`) === hex, 'the SHA256 line in the notes is the fallback');
   check(releaseSha256(undefined, 'no hash here') === undefined, 'no hash: nothing to compare');
-  const dl = path.join(base, 'AgentIDE-Setup-9.9.9.exe');
+  const dl = path.join(base, 'Ai-De-Setup-9.9.9.exe');
   writeFileSync(dl, 'setup bytes');
   const good = (await import('node:crypto')).createHash('sha256').update('setup bytes').digest('hex');
   let okErr = '';
@@ -453,6 +620,9 @@ try {
   let badErr = '';
   await verifyDownload(dl, hex).catch((e) => (badErr = String(e?.message ?? e)));
   check(/SHA256 불일치/.test(badErr) && !existsSync(dl), 'a mismatching download is refused and deleted', badErr);
+} catch (e) {
+  // Told here: a clean-up that fails too would hide it.
+  check(false, 'ran to the end', String((e as Error)?.stack ?? e));
 } finally {
   child.kill();
   for (let i = 0; i < 50 && exited === undefined; i++) await sleep(100);

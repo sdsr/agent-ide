@@ -90,14 +90,14 @@ async function checkGit(cwd: string): Promise<EnvItem[]> {
 async function checkGh(cwd: string): Promise<EnvItem[]> {
   const v = await tool('gh', ['--version'], cwd);
   if (!v || v.code !== 0)
-    return [{ id: 'gh', group: 'tools', label: 'GitHub CLI (gh)', status: 'warn', detail: 'gh가 없어요. 작업 브랜치로 PR을 만들고 PR 상태를 읽을 때 필요해요. 설치: winget install --id GitHub.cli' }];
+    return [{ id: 'gh', group: 'tools', label: 'GitHub CLI (gh)', status: 'warn', detail: 'gh가 없어요. GitHub에 로그인하고 작업 브랜치로 PR을 만들 때 필요해요. 설치: winget install --id GitHub.cli' }];
   const a = await tool('gh', ['auth', 'status'], cwd);
   const who = /Logged in to (\S+)(?: account| as) (\S+)/.exec(a?.out ?? '');
   const auth: EnvItem =
     a?.code === 0
       ? { id: 'gh-auth', group: 'tools', label: 'gh 로그인', status: 'ok', detail: who ? `${who[1]} · ${who[2]}` : '로그인돼 있어요' }
-      : { id: 'gh-auth', group: 'tools', label: 'gh 로그인', status: 'warn', detail: 'GitHub에 로그인돼 있지 않아요. PR을 만들려면 gh auth login이 필요해요.', fix: 'gh-login' };
-  return [{ id: 'gh', group: 'tools', label: 'GitHub CLI (gh)', status: 'ok', detail: firstLine(v.out) }, auth];
+      : { id: 'gh-auth', group: 'tools', label: 'gh 로그인', status: 'warn', detail: 'GitHub에 로그인돼 있지 않아요. PR을 만들고 상태를 읽으려면 로그인이 필요해요.', fix: 'gh-login' };
+  return [{ id: 'gh', group: 'tools', label: 'GitHub CLI (gh)', status: 'ok', detail: `${firstLine(v.out)}${isBundled(which('gh')) ? ' · 앱에 들어 있는 gh' : ''}` }, auth];
 }
 
 async function checkNode(cwd: string): Promise<EnvItem[]> {
@@ -110,7 +110,7 @@ async function checkNode(cwd: string): Promise<EnvItem[]> {
         group: 'tools',
         label: 'Node.js',
         status: 'warn',
-        detail: `PATH에 Node.js가 없어요. npx로 띄우는 에이전트(Codex 등)와 npm을 쓰는 작업 명령이 안 돼요. 앱 자체는 내장 런타임(${process.version})으로 돌아가요. https://nodejs.org 에서 LTS를 설치해 주세요.`,
+        detail: `PATH에 Node.js가 없어요. npx로 띄우는 에이전트(ACP 레지스트리)와 npm을 쓰는 작업 명령이 안 돼요. 앱 자체는 내장 런타임(${process.version})으로 돌아가요. https://nodejs.org 에서 LTS를 설치해 주세요.`,
       },
     ];
   return [{ id: 'node', group: 'tools', label: 'Node.js', status: 'ok', detail: `${firstLine(v.out)}${npx ? ' · npx 있음' : ' · npx 없음'}${isBundled(which('node')) ? ' · 앱에 들어 있는 Node.js' : ''}` }];
@@ -308,7 +308,7 @@ export async function initRepo(dir: string): Promise<{ initialized: boolean; com
   const add = await G.git(dir, ['add', '-A'], 300000);
   if (add.code !== 0) throw new Error(`파일을 담지 못했어요: ${(add.stderr || add.stdout).trim()}`);
   const ident: string[] = [];
-  if (!(await G.git(dir, ['config', 'user.email'])).stdout.trim()) ident.push('-c', 'user.email=agentide@localhost');
+  if (!(await G.git(dir, ['config', 'user.email'])).stdout.trim()) ident.push('-c', 'user.email=ai-de@localhost');
   if (!(await G.git(dir, ['config', 'user.name'])).stdout.trim()) ident.push('-c', 'user.name=Ai-De');
   const c = await G.git(dir, [...ident, 'commit', '-m', '첫 커밋', '--no-verify'], 300000);
   if (c.code !== 0) throw new Error(`첫 커밋을 하지 못했어요: ${(c.stderr || c.stdout).trim()}`);

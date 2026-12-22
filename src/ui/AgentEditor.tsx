@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ALL_PRESETS } from '../core/presets';
 import { profileFromEntry, type RegistryEntry } from '../core/acp-registry';
 import type { AgentProfile, Role } from '../core/types';
+import { Chevron } from './icons';
 import { call } from './api';
 import { InstallLink, LoginChoices } from './login';
-import { useApp } from './util';
+import { useUnsaved } from './unsaved';
+import { useApp, useModalKeys } from './util';
 
 const BLANK_ACP: AgentProfile = { id: '', name: '', color: '#c792ea', enabled: true, driver: 'acp', command: '', args: [], modes: {}, model: '' };
 const BLANK_API: AgentProfile = { id: '', name: '', color: '#82aaff', enabled: true, driver: 'api', apiFormat: 'openai', baseUrl: '', model: '', apiKeyRef: '' };
@@ -35,6 +37,13 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
   const [check, setCheck] = useState<{ id: string; result?: Check; error?: string } | null>(null);
   const checking = !!check && !check.result && !check.error;
   const [saving, setSaving] = useState(false);
+  const asIs = JSON.stringify([p, argsText, envText, apiKey]);
+  const [opened] = useState(asIs);
+  useUnsaved(existing ? `${existing.name} 설정` : '새 에이전트', asIs !== opened);
+  /** A click beside the window: what was changed in it is asked about first. */
+  const leave = async () => {
+    if (asIs === opened || (await confirm({ title: '저장 안 한 설정', body: '바꾼 내용을 저장하지 않고 닫을까요?', ok: '버리고 닫기', danger: true }))) onClose();
+  };
   // Call name, colour, command, mode names, environment and the like: open for a new agent or one with no command,
   // and when a check fails; folded otherwise.
   const [advanced, setAdvanced] = useState(!existing || (existing.driver === 'acp' && !existing.command));
@@ -44,13 +53,13 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
     () => state.plugins.filter((x) => x.enabled).flatMap((x) => x.agents.map((a) => ({ value: `plugin:${x.key}:${a.id}`, label: `${a.name} (플러그인 ${x.name})`, profile: a }))),
     [state.plugins],
   );
-  // A typed key and the result of testing it belong only to this connection.
-  const resetConnection = () => {
-    setApiKey('');
+  // A typed key belongs to the current connection. A late check also loses its id when that connection changes.
+  const changeKey = (value: string) => {
+    setApiKey(value);
     setCheck(null);
   };
   const set = <K extends keyof AgentProfile>(k: K, v: AgentProfile[K]) => {
-    if (p[k] !== v && ['driver', 'apiFormat', 'baseUrl', 'apiKeyRef'].includes(k)) resetConnection();
+    if (p[k] !== v && ['driver', 'apiFormat', 'baseUrl', 'apiKeyRef'].includes(k)) changeKey('');
     setP((o) => ({ ...o, [k]: v }));
   };
   const setMode = (role: Role, v: string) => setP((o) => ({ ...o, modes: { ...(o.modes ?? {}), [role]: v } }));
@@ -64,7 +73,7 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
           : (pluginPresets.find((x) => x.value === value)?.profile ?? ALL_PRESETS.find((d) => d.id === value));
     if (!base) return;
     const copy = structuredClone({ ...base, enabled: true });
-    resetConnection();
+    changeKey('');
     setP(copy);
     setArgsText((copy.args ?? []).join('\n'));
     setEnvText(envToText(copy.env));
@@ -83,10 +92,9 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
     }
     setSaving(true);
     const list = existing ? profiles.map((x) => (x.id === existing.id ? next : x)) : [...profiles, next];
-    const ok = await act('agents.save', { profiles: list });
-    if (ok !== undefined && apiKey && keyName) {
-      await act('secrets.set', { name: keyName, value: apiKey });
-    }
+    // Together: the key that can't be saved leaves the agent as it was, and this window open with what was typed.
+    const key = apiKey && keyName ? { name: keyName, value: apiKey } : undefined;
+    const ok = await act('agents.save', { profiles: list, key });
     setSaving(false);
     if (ok !== undefined) onClose();
   };
@@ -101,7 +109,7 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
   const [registry, setRegistry] = useState(false);
   const pickEntry = (e: RegistryEntry) => {
     const copy = profileFromEntry(e, profiles.map((x) => x.id));
-    resetConnection();
+    changeKey('');
     setP(copy);
     setArgsText((copy.args ?? []).join('\n'));
     setEnvText(envToText(copy.env));
@@ -137,7 +145,7 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
       if (r.terminal) {
         // The window stays (it may hold changes not saved yet); the terminal tab is ready behind it.
         showTab('term');
-        setLogin((l) => ({ ...l, busy: undefined, done: `오른쪽 터미널 탭에서 로그인 명령을 실행했어요. 이 창을 닫고 터미널의 안내를 따라 주세요. 끝나면 「로그인」을 다시 눌러 확인할 수 있어요.` }));
+        setLogin((l) => ({ ...l, busy: undefined, done: `오른쪽 「터미널」 탭에서 로그인 명령을 실행했어요. 이 창을 닫고 터미널의 안내를 따라 주세요. 끝나면 「로그인」을 다시 눌러 확인할 수 있어요.` }));
         return;
       }
       if (r.notYet) {
@@ -166,12 +174,14 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
     if (check) void act('agents.checkCancel', { checkId: check.id });
   };
 
+  const back = useRef<HTMLDivElement>(null);
+  useModalKeys(back);
   if (registry) return <RegistryPicker onPick={pickEntry} onClose={() => setRegistry(false)} />;
 
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div ref={back} className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && void leave()}>
       <div className="modal">
-        <h2>{existing ? `${existing.name} 설정` : '에이전트 추가'}</h2>
+        <h2>{existing ? `${existing.name} 설정` : '에이전트 직접 추가'}</h2>
         {p.note && <div className="note" style={{ marginBottom: 12 }}>{p.note}</div>}
         <div className="form">
           {!existing && (
@@ -209,23 +219,15 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
           {keyName && (
             <>
               <label>API 키</label>
-              <input
-                className="inp"
-                type="password"
-                value={apiKey}
-                onChange={(e) => {
-                  setApiKey(e.target.value);
-                  setCheck(null);
-                }}
-                placeholder={keySaved ? '저장된 키 있음 (바꾸려면 입력)' : '키 붙여넣기 (Windows DPAPI로 암호화해 저장)'}
-              />
+              <input className="inp" type="password" value={apiKey} onChange={(e) => changeKey(e.target.value)} placeholder={keySaved ? '저장된 키 있음 (바꾸려면 입력)' : '키 붙여넣기 (Windows DPAPI로 암호화해 저장)'} />
             </>
           )}
           <label>지침</label>
           <textarea className="inp" value={p.instructions ?? ''} onChange={(e) => set('instructions', e.target.value)} placeholder="이 에이전트에게만 주는 지침 (예: 리뷰할 때 보안 문제를 먼저 봐)" />
           <div className="full">
             <button className="btn small ghost" onClick={() => setAdvanced((x) => !x)}>
-              {advanced ? '고급 설정 접기 ▾' : '고급 설정 ▸'}
+              <Chevron open={advanced} />
+              고급 설정
             </button>
             {!advanced && <span className="hint"> {p.driver === 'api' ? '호출 이름, 색, API 형식·주소, 키 이름, 최대 토큰, 이미지, 메모' : '호출 이름, 색, 실행 명령, 인자, 모드 이름, 환경 변수, 메모'}</span>}
           </div>
@@ -247,7 +249,7 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
               {p.driver === 'acp' ? (
                 <>
                   <label>실행 명령</label>
-                  <input className="inp" value={p.command ?? ''} onChange={(e) => set('command', e.target.value)} placeholder="$claude-acp 또는 실행 파일 경로" />
+                  <input className="inp" value={p.command ?? ''} onChange={(e) => set('command', e.target.value)} placeholder="$claude 또는 실행 파일 경로" />
                   <label>인자 (줄마다 하나)</label>
                   <textarea className="inp" value={argsText} onChange={(e) => setArgsText(e.target.value)} placeholder="acp" />
                   <label>자문 모드</label>
@@ -259,14 +261,14 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
                   <label>환경변수</label>
                   <textarea className="inp" value={envText} onChange={(e) => setEnvText(e.target.value)} placeholder="KEY=VALUE (줄마다 하나)" />
                   <div className="full hint">
-                    $claude-acp 는 앱에 들어 있는 Claude ACP 어댑터예요. Gemini는 Antigravity CLI(%LOCALAPPDATA%\agy\bin\agy.exe, 인자 acp)를 써요. 모드 이름은 에이전트마다 달라요. 틀리면 로그 탭에 쓸 수 있는 모드 목록이 나와요.
+                    $claude·$codex·$grok·$kimi·$qwen은 이 PC에 깔린 각 회사의 프로그램이고, 뒤에 -app을 붙이면(예: $claude-app) 앱 전용으로 설치한 프로그램이에요. Gemini는 Antigravity CLI(%LOCALAPPDATA%\agy\bin\agy.exe, 인자 acp)를 써요. 모드 이름은 에이전트마다 달라요. 틀리면 로그 탭에 쓸 수 있는 모드 목록이 나와요.
                   </div>
                 </>
               ) : (
                 <>
                   <label>API 형식</label>
                   <select className="sel" value={p.apiFormat ?? 'openai'} onChange={(e) => set('apiFormat', e.target.value as any)}>
-                    <option value="openai">OpenAI 호환 (OpenAI, Gemini API, Ollama, LM Studio)</option>
+                    <option value="openai">OpenAI 호환 (OpenAI, Gemini, Grok, DeepSeek, Kimi, Ollama 등)</option>
                     <option value="anthropic">Anthropic (Claude API)</option>
                   </select>
                   <label>API 주소</label>
@@ -299,6 +301,22 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
               <label>메모</label>
               <input className="inp" value={p.note ?? ''} onChange={(e) => set('note', e.target.value)} placeholder="화면에만 보여요. 에이전트에게는 안 보내요." />
             </>
+          )}
+        </div>
+        <div className="row agent-try">
+          {checking ? (
+            <button className="btn small" onClick={stopCheck}>
+              확인 멈추기
+            </button>
+          ) : (
+            <button className="btn small" title="저장하기 전에 이 설정으로 에이전트가 뜨는지 확인해요. 메시지는 보내지 않아서 사용량이 들지 않아요." onClick={runCheck}>
+              연결 확인
+            </button>
+          )}
+          {p.driver === 'acp' && (
+            <button className="btn small" disabled={!!login && !login.info && !login.error} title="이 에이전트가 알려 주는 로그인 방법을 보여 줘요. 메시지는 보내지 않아요." onClick={() => void loadLogin()}>
+              로그인
+            </button>
           )}
         </div>
         {check && (
@@ -358,44 +376,18 @@ export function AgentEditor({ id, onClose }: { id: string; onClose: () => void }
           </div>
         )}
         <div className="modal-foot">
-          <button className="btn primary" disabled={saving || !p.id} onClick={save}>
-            저장
-          </button>
-          <button className="btn" onClick={onClose}>
-            취소
-          </button>
-          {checking ? (
-            <button className="btn" onClick={stopCheck}>
-              확인 멈추기
-            </button>
-          ) : (
-            <button className="btn" title="저장하기 전에 이 설정으로 에이전트가 뜨는지 확인해요. 메시지는 보내지 않아서 사용량이 들지 않아요." onClick={runCheck}>
-              연결 확인
-            </button>
-          )}
-          {p.driver === 'acp' && (
-            <button className="btn" disabled={!!login && !login.info && !login.error} title="이 에이전트가 알려 주는 로그인 방법을 보여 줘요. 메시지는 보내지 않아요." onClick={() => void loadLogin()}>
-              로그인
-            </button>
-          )}
-          <div className="spacer" />
           {existing ? (
             <button className="btn danger" onClick={remove}>
               삭제
             </button>
-          ) : (
-            <button
-              className="btn ghost"
-              onClick={async () => {
-                if (await confirm({ title: '기본 목록 복원', body: '에이전트 목록을 기본값(Claude, Gemini)으로 되돌릴까요? 추가하거나 고친 에이전트는 사라져요.', ok: '복원', danger: true })) {
-                  await act('agents.reset');
-                  onClose();
-                }
-              }}
-            >
-              기본 목록 복원
-            </button>
-          )}
+          ) : null}
+          <div className="spacer" />
+          <button className="btn" onClick={onClose}>
+            취소
+          </button>
+          <button className="btn primary" disabled={saving || !p.id} onClick={save}>
+            저장
+          </button>
         </div>
       </div>
     </div>
@@ -420,8 +412,10 @@ function RegistryPicker({ onPick, onClose }: { onPick: (e: RegistryEntry) => voi
   }, []);
   const shown = (list ?? []).filter((e) => !q.trim() || `${e.name} ${e.id} ${e.description}`.toLowerCase().includes(q.trim().toLowerCase()));
   const cmd = (e: RegistryEntry) => (e.run ? [e.run.runner, ...(e.run.runner === 'npx' ? ['-y'] : []), e.run.package, ...e.run.args].join(' ') : '');
+  const back = useRef<HTMLDivElement>(null);
+  useModalKeys(back);
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div ref={back} className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal registry">
         <h2>ACP 레지스트리</h2>
         <div className="hint" style={{ marginBottom: 8 }}>

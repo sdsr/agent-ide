@@ -1,4 +1,6 @@
 import type { AgentProfile, ChatMessage, PermissionRequestInfo, RoomSettings, RoomSnapshot, TaskInfo } from '../core/types';
+import type { GitHubLogin } from '../server/github';
+import type { InstallInfo, ToolState } from '../server/tools';
 import type { PluginInfo } from '../server/plugins';
 import type { UpdateInfo } from '../server/updater';
 
@@ -46,9 +48,16 @@ export interface UiState {
   buildId?: string;
   /** Problems the server wants the user to see (a broken settings file was set aside). */
   warnings: string[];
+  /** The last run of the app didn't end as it should. */
+  lastCrash?: { at: number; why?: string; seen?: boolean };
+  /** Agent programs the app can install: which are here, and the installs of this run. */
+  tools?: ToolState;
+  installs: InstallInfo[];
+  /** A GitHub login going on, or how the last one ended. */
+  github?: GitHubLogin;
 }
 
-export const initialState: UiState = { connected: false, secretNames: [], plugins: [], terms: [], logs: {}, warnings: [] };
+export const initialState: UiState = { connected: false, secretNames: [], plugins: [], terms: [], logs: {}, warnings: [], installs: [] };
 
 export type Action = { type: 'connected'; value: boolean } | { type: 'event'; ev: any } | { type: 'term-start'; id: string; command: string };
 
@@ -125,8 +134,15 @@ export function reducer(state: UiState, action: Action): UiState {
           update: ev.state.update ?? state.update,
           buildId: ev.state.buildId ?? state.buildId,
           warnings: ev.state.warnings ?? [],
+          lastCrash: ev.state.lastCrash,
+          tools: ev.state.tools,
+          installs: ev.state.installs ?? [],
+          github: ev.state.github,
         };
       }
+      if (ev.type === 'tools') return { ...state, tools: ev.tools };
+      if (ev.type === 'install') return { ...state, tools: ev.tools, installs: [...state.installs.filter((x) => x.tool !== ev.info.tool), ev.info] };
+      if (ev.type === 'github') return { ...state, github: ev.login ?? undefined };
       if (ev.type === 'update') return { ...state, update: ev.update };
       if (ev.type === 'sessions') return { ...state, sessions: ev.sessions };
       if (ev.type === 'room') {

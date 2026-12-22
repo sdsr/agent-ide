@@ -6,6 +6,8 @@ export const MAX_OUTPUT = 6000;
 export const MAX_DIFF = 6000;
 const MAX_DIFFS = 4;
 const MAX_EDITS = 6;
+/** Stands for output that only the agent's own terminal has. */
+export const IN_TERMINAL = '(터미널 출력은 에이전트 쪽 터미널에 있어요)';
 
 export function cap(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) + `\n… (${text.length - max}자 더 있음)` : text;
@@ -143,7 +145,7 @@ export function acpToolUpdate(u: any, prev?: ToolEvent, prevDetail?: ToolDetail)
         if (counts.length < MAX_EDITS) counts.push({ path: c.path, ...lineCounts(oldText, newText) });
         if (diffs.length < MAX_DIFFS) diffs.push({ path: c.path, text: shortDiff(oldText, newText) });
       } else if (c?.type === 'terminal') {
-        texts.push('(터미널 출력은 에이전트 쪽 터미널에 있어요)');
+        texts.push(IN_TERMINAL);
       }
     }
     if (texts.length) detail.output = cap(texts.join('\n'), MAX_OUTPUT);

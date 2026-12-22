@@ -1,46 +1,48 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import type { RoomMode } from '../core/types';
 import { AgentEditor } from './AgentEditor';
+import { AiConnectWindow } from './AiConnect';
 import { ptyEvent } from './Terminal';
 import { InstructionsPanel } from './InstructionsPanel';
-import { Mascot, MascotFace } from './Mascot';
+import { Mascot } from './Mascot';
+import { MenuButton, PopButton } from './Menu';
 import { PluginsPanel } from './PluginsPanel';
 import { UpdatePanel } from './UpdatePanel';
 import { call, connectEvents } from './api';
+import { Boundary } from './Boundary';
 import { Chat } from './Chat';
 import { FolderPicker } from './FolderPicker';
 import { Guide } from './Guide';
 import { editorGuard } from './FileEditor';
+import { longDraft, unsavedForms } from './unsaved';
 import { RightPanel } from './RightPanel';
 import { SetupsPanel } from './SetupsPanel';
 import { EnvPanel } from './EnvPanel';
+import { ReportPanel } from './ReportPanel';
+import { Icon } from './icons';
 import { Sidebar } from './Sidebar';
 import { useNotifications } from './notify';
 import { initialState, reducer } from './store';
 import type { GitStatus } from '../server/gitops';
-import { AppCtx, leaderOf, profileOf, sendUiCommand, useApp, useGitVersion, type Ctx, type DialogOpts, type FolderPickOpts, type Panel, type RightTab } from './util';
+import { AppCtx, sendUiCommand, useApp, useGitVersion, useModalKeys, type Ctx, type DialogOpts, type FolderPickOpts, type Panel, type RightTab } from './util';
 
 interface DialogState extends DialogOpts {
   input?: { value: string; placeholder?: string };
   resolve: (v: string | boolean | null) => void;
 }
 
-const MODES: { id: RoomMode; label: string; tip: string }[] = [
-  { id: 'chat', label: '그룹 채팅', tip: '멘션이 없으면 켜진 에이전트 전원이 차례로 답해요. 실행 권한은 지정한 에이전트만.' },
-  { id: 'lead', label: '리더 + 자문', tip: '리더만 파일을 고치고, 자문들은 의견만 내요. 자문 답은 리더에게 돌아가요.' },
-  { id: 'parallel', label: '병렬 개발', tip: '리더나 사용자가 /task @이름 으로 작업을 나누면 각자 별도 git worktree에서 작업해요. /task @이름 @이름 은 같은 일을 여럿이 따로 해서 비교해요.' },
-];
+/** Whether the right panel is open: closed the first time, then as the user left it. */
+const RIGHT_KEY = 'ai-de.right';
 
 /** A start setup was applied (server event): keep its preview address for the project, then let the window show it. */
 function setupEvent(ev: any): boolean {
   if (ev.type !== 'setup-applied') return false;
   if (ev.previewUrl && ev.projectDir) {
-    localStorage.setItem(`agentide.preview:${ev.projectDir}`, ev.previewUrl);
+    localStorage.setItem(`ai-de.preview:${ev.projectDir}`, ev.previewUrl);
     // Its dev server was just started: the preview waits for it a while before saying it doesn't answer.
-    sessionStorage.setItem(`agentide.preview.wait:${ev.projectDir}`, String(Date.now() + 30000));
-    window.dispatchEvent(new CustomEvent('agentide-preview', { detail: { projectDir: ev.projectDir, url: ev.previewUrl } }));
+    sessionStorage.setItem(`ai-de.preview.wait:${ev.projectDir}`, String(Date.now() + 30000));
+    window.dispatchEvent(new CustomEvent('ai-de-preview', { detail: { projectDir: ev.projectDir, url: ev.previewUrl } }));
   }
-  window.dispatchEvent(new CustomEvent('agentide-setup', { detail: ev }));
+  window.dispatchEvent(new CustomEvent('ai-de-setup', { detail: ev }));
   return true;
 }
 
@@ -51,16 +53,32 @@ export function App() {
   const [editing, setEditing] = useState<string | 'new' | null>(null);
   const [tab, setTab] = useState<RightTab>('diff');
   const [fileRel, setFileRel] = useState<string | null>(null);
-  const [rightOpen, setRightOpen] = useState(true);
-  const [projMenu, setProjMenu] = useState(false);
+  const [rightOpen, setRightState] = useState(() => localStorage.getItem(RIGHT_KEY) === '1');
+  const setRightOpen = useCallback((open: boolean) => {
+    localStorage.setItem(RIGHT_KEY, open ? '1' : '0');
+    setRightState(open);
+  }, []);
   const [everConnected, setEverConnected] = useState(false);
   const [panel, setPanel] = useState<Panel | null>(null);
   /** The first-run guide: open, out of the way while a terminal login runs, or closed. */
   const [guide, setGuide] = useState<'open' | 'away' | null>(null);
+  /** The AI 연결 window, the same way. */
+  const [connect, setConnect] = useState<'open' | 'away' | null>(null);
   const guideChecked = useRef(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  const openDialog = useRef<DialogState | null>(null);
+  /** One question at a time: a new one takes the place of the one open, which then counts as cancelled. */
+  const ask = useCallback((d: DialogState | null) => {
+    if (d) openDialog.current?.resolve(null);
+    openDialog.current = d;
+    setDialog(d);
+  }, []);
   const [picker, setPicker] = useState<(FolderPickOpts & { resolve: (dir: string | null) => void }) | null>(null);
   const firstBuild = useRef<string | undefined>(undefined);
+  /** The server runs a newer build than this page, which was not reloaded because something in it isn't saved. */
+  const [newBuild, setNewBuild] = useState(false);
+  /** The question before the window closes is open. */
+  const closing = useRef(false);
   const fileRelRef = useRef<string | null>(null);
   fileRelRef.current = fileRel;
 
@@ -72,7 +90,7 @@ export function App() {
   const dropEdits = useCallback(async (then: string): Promise<boolean> => {
     if (!editorGuard.dirty) return true;
     return new Promise<boolean>((resolve) =>
-      setDialog({ title: '저장 안 한 편집', body: `${fileRelRef.current ?? ''}\n저장하지 않은 편집을 버리고 ${then}?`, ok: '버리고 계속', danger: true, resolve: (v) => resolve(v === true) }),
+      ask({ title: '저장 안 한 편집', body: `${fileRelRef.current ?? ''}\n저장하지 않은 편집을 버리고 ${then}?`, ok: '버리고 계속', danger: true, resolve: (v) => resolve(v === true) }),
     );
   }, []);
 
@@ -91,8 +109,52 @@ export function App() {
   useEffect(() => {
     if (!state.buildId) return;
     if (!firstBuild.current) firstBuild.current = state.buildId;
-    else if (firstBuild.current !== state.buildId) location.reload();
+    else if (firstBuild.current !== state.buildId) {
+      // Edits and changed settings would go with the page: the user reloads it when they are ready.
+      if (editorGuard.dirty || unsavedForms().length) setNewBuild(true);
+      else location.reload();
+    }
   }, [state.buildId]);
+
+  /** What a close or a reload of the page would lose. */
+  const unsavedNow = () => [...(editorGuard.dirty ? [`${fileRelRef.current ?? '파일'} 편집`] : []), ...unsavedForms()];
+
+  // The app window's close button (and Alt+F4) asks here first: see installer/Window.cs.
+  const askClose = useRef<() => Promise<void>>(async () => undefined);
+  askClose.current = async () => {
+    const host = (window as any).chrome?.webview;
+    if (closing.current) return host.postMessage('asking');
+    const w = await Promise.race([
+      call<{ work: string[] }>('app.closing').catch(() => undefined),
+      new Promise<undefined>((r) => setTimeout(() => r(undefined), 1200)),
+    ]);
+    const lost = [...unsavedNow(), ...(longDraft() ? ['쓰고 있던 글'] : [])];
+    const work = w?.work ?? [];
+    if (!lost.length && !work.length) return host.postMessage('close');
+    closing.current = true;
+    host.postMessage('asking');
+    dialog?.resolve(null);
+    const body = [lost.length ? `저장하지 않은 것: ${lost.join(', ')}` : '', work.length ? `닫으면 멈추는 것: ${work.join(', ')}` : ''].filter(Boolean).join('\n');
+    const yes = await new Promise<boolean>((resolve) => ask({ title: '창을 닫을까요?', body, ok: '닫기', danger: true, resolve: (v) => resolve(v === true) }));
+    closing.current = false;
+    if (yes) host.postMessage('close');
+  };
+  useEffect(() => {
+    const host = (window as any).chrome?.webview;
+    const onHost = (e: { data: unknown }) => {
+      if (e.data === 'close?') void askClose.current();
+    };
+    host?.addEventListener('message', onHost);
+    // A browser asks with its own words; it can't be told what is at stake.
+    const onLeave = (e: BeforeUnloadEvent) => {
+      if (unsavedNow().length || (!host && (live.current.busy || live.current.working))) e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onLeave);
+    return () => {
+      host?.removeEventListener('message', onHost);
+      window.removeEventListener('beforeunload', onLeave);
+    };
+  }, []);
 
   useEffect(
     () =>
@@ -115,15 +177,19 @@ export function App() {
         setRightOpen(true);
       }
     };
-    window.addEventListener('agentide-setup', on);
-    return () => window.removeEventListener('agentide-setup', on);
+    window.addEventListener('ai-de-setup', on);
+    return () => window.removeEventListener('ai-de-setup', on);
   }, []);
 
   const [quickOpen, setQuickOpen] = useState(false);
   const [keysHelp, setKeysHelp] = useState(false);
   // The key handler is set up once; it reads the latest state from here.
-  const live = useRef({ state, busy: false });
-  live.current = { state, busy: !!state.room?.activeAgentId || (state.room?.queue.length ?? 0) > 0 };
+  const live = useRef({ state, busy: false, working: false });
+  live.current = {
+    state,
+    busy: !!state.room?.activeAgentId || (state.room?.queue.length ?? 0) > 0,
+    working: !!state.room?.tasks.some((t) => t.status === 'running' || t.status === 'queued' || !!t.stage),
+  };
 
   // Window-wide keys. In the Edge fallback window the browser may keep some of them for itself.
   useEffect(() => {
@@ -175,11 +241,22 @@ export function App() {
     async <T,>(action: string, body: Record<string, unknown> = {}): Promise<T | undefined> => {
       // Wherever a project switch starts, the open file's unsaved edits are asked about first.
       if (action === 'project.open' && !(await dropEdits('다른 프로젝트를 열까요'))) return undefined;
-      try {
-        return await call<T>(action, body);
-      } catch (e: any) {
-        toast(e?.message ?? String(e));
-        return undefined;
+      for (;;) {
+        try {
+          return await call<T>(action, body);
+        } catch (e: any) {
+          // A folder whose own git settings start programs: opened only when the user says so (asked again if they changed).
+          if (e?.code === 'GIT_PROGRAMS') {
+            const yes = await new Promise<boolean>((resolve) =>
+              ask({ title: '믿는 폴더인가요?', body: e.message, ok: '믿고 열기', danger: true, resolve: (v) => resolve(v === true) }),
+            );
+            if (!yes) return undefined;
+            body = { ...body, trustGit: true };
+            continue;
+          }
+          toast(e?.message ?? String(e));
+          return undefined;
+        }
       }
     },
     [toast, dropEdits],
@@ -199,24 +276,24 @@ export function App() {
       }
     },
     openAgent: (id) => setEditing(id),
+    openConnect: () => setConnect('open'),
     showTab: (t) => {
       setTab(t);
       setRightOpen(true);
     },
-    confirm: (o) => new Promise<boolean>((resolve) => setDialog({ ...o, resolve: (v) => resolve(v === true) })),
+    confirm: (o) => new Promise<boolean>((resolve) => ask({ ...o, resolve: (v) => resolve(v === true) })),
     promptText: (o) =>
       new Promise<string | null>((resolve) =>
-        setDialog({ ...o, input: { value: o.value ?? '', placeholder: o.placeholder }, resolve: (v) => resolve(typeof v === 'string' ? v : null) }),
+        ask({ ...o, input: { value: o.value ?? '', placeholder: o.placeholder }, resolve: (v) => resolve(typeof v === 'string' ? v : null) }),
       ),
     openPanel: (p) => setPanel(p),
     pickFolder: (o) => new Promise<string | null>((resolve) => setPicker({ ...o, resolve })),
   };
 
   const room = state.room;
-  const profiles = state.config?.profiles ?? [];
-  const busy = !!room?.activeAgentId || (room?.queue.length ?? 0) > 0 || !!room?.asking;
-  const nameOf = (id: string) => profileOf(state, id)?.name ?? id;
-  const activeName = room?.activeAgentId ? nameOf(room.activeAgentId) : '';
+  // Before a project is open there is nothing to show there but the agents' logs.
+  const showRight = rightOpen && (!!room || tab === 'logs');
+  const running = room?.tasks.filter((t) => t.status === 'running' || t.status === 'queued').length ?? 0;
   const bell = useNotifications(state);
 
   // The guide opens by itself for someone new: it was never closed and no project was ever opened.
@@ -230,13 +307,25 @@ export function App() {
     void act('guide.seen');
   };
 
+  /** After an error in one of the windows on top of the page: which one it was isn't known. */
+  const closeWindows = () => {
+    if (guide) closeGuide();
+    setConnect(null);
+    setEditing(null);
+    setPanel(null);
+    setQuickOpen(false);
+    setKeysHelp(false);
+  };
+
   const pickProject = async () => {
-    setProjMenu(false);
     const dir = await ctx.pickFolder({ title: '프로젝트 폴더 열기', ok: '이 폴더 열기' });
     if (dir) await act('project.open', { dir });
   };
 
-  const setMode = (mode: RoomMode) => act('room.settings', { patch: { mode } });
+  const toggleBell = async () => {
+    const err = await bell.click();
+    if (err) toast(err);
+  };
 
   return (
     <AppCtx.Provider value={ctx}>
@@ -252,156 +341,96 @@ export function App() {
           </button>
           {!!state.update?.behind && state.update.supported && (
             <button className="btn small update-badge" onClick={() => setPanel('update')} title="새 버전이 있어요">
-              ⬆ {state.update.mode === 'release' ? `${state.update.latest} 업데이트` : `업데이트 ${state.update.behind}`}
+              <Icon name="update" size={14} />
+              {state.update.mode === 'release' ? `${state.update.latest} 업데이트` : `업데이트 ${state.update.behind}`}
             </button>
           )}
-          <div style={{ position: 'relative', minWidth: 0 }}>
-            <button className="project-btn" onClick={() => setProjMenu((v) => !v)} title={room?.projectDir ?? '프로젝트 열기'}>
-              📁 <span>{room ? room.projectDir : '프로젝트 열기'}</span> ▾
-            </button>
-            {projMenu && <ProjectMenu onPick={pickProject} onClose={() => setProjMenu(false)} />}
-          </div>
-          {room && <BranchChip />}
-          {room && (
-            <>
-              <div className="seg" role="tablist">
-                {MODES.map((m) => (
-                  <button key={m.id} className={room.settings.mode === m.id ? 'on' : ''} title={m.tip} onClick={() => setMode(m.id)}>
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-              {room.settings.mode !== 'chat' && (
-                <label className="check" title="파일을 고치는 에이전트">
-                  리더
-                  <select className="sel" value={leaderOf(profiles, room.settings) ?? ''} onChange={(e) => act('room.settings', { patch: { leaderId: e.target.value } })}>
-                    {profiles
-                      .filter((p) => p.enabled)
-                      .map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-              )}
-              <label className="check" title="리더·작업자의 파일 수정 요청을 묻지 않고 허용">
-                <input type="checkbox" checked={room.settings.autoApproveEdits} onChange={(e) => act('room.settings', { patch: { autoApproveEdits: e.target.checked } })} />
-                편집 자동 승인
-              </label>
-              <label className="check" title="리더·작업자의 명령 실행 요청을 묻지 않고 허용 (주의)">
-                <input type="checkbox" checked={room.settings.autoApproveCommands} onChange={(e) => act('room.settings', { patch: { autoApproveCommands: e.target.checked } })} />
-                명령 자동 승인
-              </label>
-              {room.settings.mode === 'parallel' && (
-                <label className="check" title="리더가 /task로 나눈 작업을 바로 시작하지 않고, 대화에 계획 카드로 보여 줘요. 고치고 승인하면 시작해요.">
-                  <input type="checkbox" checked={!!room.settings.taskApproval} onChange={(e) => act('room.settings', { patch: { taskApproval: e.target.checked } })} />
-                  작업 계획 승인
-                </label>
-              )}
-              <label className="check" title="에이전트가 파일을 바꾸면 다른 에이전트가 그 변경을 읽기 전용으로 리뷰해요. 고칠 게 있으면 작성자에게 돌려보내요.">
-                <input type="checkbox" checked={!!room.settings.autoReview} onChange={(e) => act('room.settings', { patch: { autoReview: e.target.checked } })} />
-                자동 리뷰
-              </label>
-              {room.settings.autoReview && (
-                <select className="sel" title="리뷰할 에이전트" value={room.settings.reviewerId ?? ''} onChange={(e) => act('room.settings', { patch: { reviewerId: e.target.value } })}>
-                  <option value="">리뷰어 자동</option>
-                  {profiles
-                    .filter((p) => p.enabled)
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                </select>
-              )}
-              <label className="check" title="사용자 메시지 하나에 에이전트끼리 주고받을 수 있는 최대 횟수">
-                왕복
-                <select className="sel" value={room.settings.maxHops} onChange={(e) => act('room.settings', { patch: { maxHops: Number(e.target.value) } })}>
-                  {[2, 4, 8, 12, 20].map((n) => (
-                    <option key={n} value={n}>
-                      {n}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </>
-          )}
-          <div className="spacer" />
-          {!state.connected && everConnected && <span className="conn-off">● 서버 연결 끊김</span>}
-          {busy && (
-            <span className="status-pill">
-              <MascotFace size={16} busy />
-              {room?.asking ? `${nameOf(room.asking.from)} → ${nameOf(room.asking.to)}에게 묻는 중` : activeName ? `${activeName} 응답 중` : '대기 중'}
-              {room && room.queue.length > 0 && ` · 대기 ${room.queue.length}`}
-            </span>
-          )}
-          {room && (
-            <button className="btn danger" disabled={!busy} onClick={() => act('room.stop')} title="진행 중인 턴과 대기열을 모두 멈춰요">
-              ■ 중단
-            </button>
-          )}
-          <button
-            className={`icon-btn bell ${bell.active ? 'on' : ''}`}
-            title={bell.title}
-            onClick={async () => {
-              const err = await bell.click();
-              if (err) toast(err);
-            }}
+          <PopButton
+            className="head-btn project-btn"
+            title={room?.projectDir ?? '프로젝트 열기'}
+            popClass="project-pop"
+            button={
+              <>
+                <Icon name="folder" />
+                <span>{room ? folderName(room.projectDir) : '프로젝트 열기'}</span>
+                <Icon name="chevronDown" size={12} />
+              </>
+            }
           >
-            {bell.active ? '🔔' : '🔕'}
-          </button>
-          {room && (
-            <button className="icon-btn" title="대화에서 찾기 (Ctrl+F)" onClick={() => sendUiCommand('find')}>
-              🔍
+            {(close) => <ProjectMenu onPick={pickProject} onClose={close} />}
+          </PopButton>
+          {room && <BranchChip />}
+          <div className="spacer" />
+          {!state.connected && everConnected && <span className="conn-off">서버 연결 끊김</span>}
+          {running > 0 && !(showRight && tab === 'tasks') && (
+            <button className="head-btn" onClick={() => ctx.showTab('tasks')} title="작업 탭 열기">
+              <Icon name="split" />
+              작업 {running}개 진행 중
             </button>
           )}
-          <button className="icon-btn" title="환경 점검: git, GitHub CLI, Node.js, 에이전트, 터미널이 제대로 준비됐는지 확인해요" onClick={() => setPanel('env')}>
-            🩺
-          </button>
-          <button className="btn ghost" onClick={() => setGuide('open')} title="처음 설정 안내: 폴더 열기, 에이전트 로그인, git 이름, 대화 방식">
-            안내
-          </button>
-          <button className="btn ghost" onClick={() => setPanel('instructions')} title="에이전트가 따를 지침 (전체, 프로젝트, 에이전트별)">
-            지침
-          </button>
-          <button className="btn ghost" onClick={() => setPanel('plugins')} title="명령, 지침, 에이전트, MCP 서버를 더하는 플러그인">
-            플러그인
-          </button>
-          {room && (
-            <button className="btn ghost" onClick={() => setPanel('setups')} title="켤 에이전트, 모드, 터미널과 명령, 미리보기를 저장해 두고 한 번에 적용해요">
-              시작 구성
+          <MenuButton
+            title="메뉴"
+            items={[
+              room && { label: '이 대화에서 찾기', icon: 'search', hint: 'Ctrl+F', onClick: () => sendUiCommand('find') },
+              'line',
+              { label: '지침', icon: 'book', title: '에이전트가 따를 지침 (전체, 프로젝트, 에이전트별)', onClick: () => setPanel('instructions') },
+              { label: '플러그인', icon: 'puzzle', title: '명령, 지침, 에이전트, MCP 서버를 더해요', onClick: () => setPanel('plugins') },
+              room && { label: '시작 구성', icon: 'layers', title: '켤 에이전트, 모드, 터미널과 명령, 미리보기를 저장해 두고 한 번에 적용해요', onClick: () => setPanel('setups') },
+              'line',
+              { label: '알림', icon: bell.active ? 'bell' : 'bellOff', hint: bell.active ? '켜짐' : '꺼짐', title: bell.title, onClick: () => void toggleBell() },
+              { label: '환경 점검', icon: 'pulse', title: 'git, GitHub CLI, Node.js, 에이전트, 터미널이 제대로 준비됐는지 확인해요', onClick: () => setPanel('env') },
+              { label: '에이전트 로그', icon: 'list', title: '에이전트 프로세스의 로그 (문제 진단용)', onClick: () => ctx.showTab('logs') },
+              { label: '문제 알리기', icon: 'flag', title: '무슨 일이 있었는지 적고, 버전과 최근 로그를 모아 복사하거나 저장해요', onClick: () => setPanel('report') },
+              'line',
+              { label: '처음 설정 안내', icon: 'help', title: '폴더 열기, AI 연결, git과 GitHub, 대화 방식', onClick: () => setGuide('open') },
+              { label: '단축키', icon: 'keyboard', hint: 'Ctrl+/', onClick: () => setKeysHelp(true) },
+              { label: '앱 정보와 업데이트', icon: 'update', onClick: () => setPanel('update') },
+            ]}
+          />
+          {/* Without a project the panel has nothing to show, except the log once it was asked for. */}
+          {(room || tab === 'logs') && (
+            <button className={`icon-btn${showRight ? ' on' : ''}`} aria-pressed={showRight} aria-label="오른쪽 패널" title="오른쪽 패널: 변경, 작업, 미리보기, 터미널 (Ctrl+B)" onClick={() => void toggleRight.current()}>
+              <Icon name="panelRight" />
             </button>
           )}
-          {room && (
-            <button className="btn ghost" disabled={busy} onClick={() => act('session.new')} title="새 대화를 시작해요. 지금 대화는 왼쪽 대화 목록에 남아요.">
-              ＋ 새 대화
-            </button>
-          )}
-          <button className="icon-btn" title="오른쪽 패널 (Ctrl+B)" onClick={() => void toggleRight.current()}>
-            {rightOpen ? '⇥' : '⇤'}
-          </button>
         </header>
-        <div className={`main ${rightOpen ? '' : 'right-closed'}`}>
-          <Sidebar selectedFile={fileRel} />
-          {room ? <Chat /> : <Welcome onPick={pickProject} onGuide={() => setGuide('open')} />}
-          {rightOpen ? <RightPanel tab={tab} setTab={setTab} fileRel={fileRel} /> : <div />}
+        <div className={`main ${showRight ? '' : 'right-closed'}`}>
+          <Boundary name="왼쪽 목록" of={room?.projectDir}>
+            <Sidebar selectedFile={fileRel} />
+          </Boundary>
+          <Boundary name="대화" of={`${room?.projectDir} ${state.sessions?.activeId}`}>
+            {room ? <Chat /> : <Welcome onPick={pickProject} onGuide={() => setGuide('open')} />}
+          </Boundary>
+          {showRight && (
+            <Boundary name="오른쪽 패널" of={`${room?.projectDir} ${tab} ${fileRel}`}>
+              <RightPanel tab={tab} setTab={setTab} fileRel={fileRel} />
+            </Boundary>
+          )}
         </div>
         {/* Before the agent editor, folder picker and dialogs, so the guide's buttons open those on top of it. */}
-        {guide && <Guide hidden={guide === 'away'} onClose={closeGuide} onAway={() => setGuide('away')} />}
-        {guide === 'away' && (
-          <button className="guide-pill" onClick={() => setGuide('open')}>
-            📋 설정 안내로 돌아가기
-          </button>
-        )}
-        {editing && <AgentEditor id={editing} onClose={() => setEditing(null)} />}
-        {panel === 'update' && <UpdatePanel onClose={() => setPanel(null)} />}
-        {panel === 'instructions' && <InstructionsPanel onClose={() => setPanel(null)} />}
-        {panel === 'plugins' && <PluginsPanel onClose={() => setPanel(null)} />}
-        {panel === 'setups' && room && <SetupsPanel onClose={() => setPanel(null)} />}
-        {panel === 'env' && <EnvPanel onClose={() => setPanel(null)} />}
-        {quickOpen && room && <QuickOpen onClose={() => setQuickOpen(false)} />}
-        {keysHelp && <KeysHelp onClose={() => setKeysHelp(false)} />}
+        <Boundary name="열린 창" onClose={closeWindows}>
+          {guide && <Guide hidden={guide === 'away'} onClose={closeGuide} onAway={() => setGuide('away')} />}
+          {guide === 'away' && (
+            <button className="guide-pill" onClick={() => setGuide('open')}>
+              설정 안내로 돌아가기
+            </button>
+          )}
+          {connect && <AiConnectWindow hidden={connect === 'away'} onClose={() => setConnect(null)} onAway={() => setConnect('away')} />}
+          {connect === 'away' && (
+            <button className="guide-pill" onClick={() => setConnect('open')}>
+              AI 연결로 돌아가기
+            </button>
+          )}
+          {editing && <AgentEditor id={editing} onClose={() => setEditing(null)} />}
+          {panel === 'update' && <UpdatePanel onClose={() => setPanel(null)} />}
+          {panel === 'instructions' && <InstructionsPanel onClose={() => setPanel(null)} />}
+          {panel === 'plugins' && <PluginsPanel onClose={() => setPanel(null)} />}
+          {panel === 'setups' && room && <SetupsPanel onClose={() => setPanel(null)} />}
+          {panel === 'env' && <EnvPanel onClose={() => setPanel(null)} />}
+          {panel === 'report' && <ReportPanel onClose={() => setPanel(null)} />}
+          {quickOpen && room && <QuickOpen onClose={() => setQuickOpen(false)} />}
+          {keysHelp && <KeysHelp onClose={() => setKeysHelp(false)} />}
+        </Boundary>
         {picker && (
           <FolderPicker
             o={picker}
@@ -415,19 +444,47 @@ export function App() {
           <Dialog
             d={dialog}
             done={(v) => {
-              setDialog(null);
+              ask(null);
               dialog.resolve(v);
             }}
           />
         )}
-        {state.warnings.length > 0 && (
+        {newBuild && (
+          <div className="warn-banner" role="alert">
+            <div className="warn-text">앱이 새 버전으로 바뀌었어요. 저장하지 않은 것을 저장한 뒤에 새로고침해 주세요.</div>
+            <button className="btn" onClick={() => location.reload()}>
+              새로고침
+            </button>
+          </div>
+        )}
+        {state.warnings.length > 0 && !newBuild && (
           <div className="warn-banner" role="alert">
             <div className="warn-text">
               {state.warnings.map((w) => (
-                <div key={w}>⚠ {w}</div>
+                <div key={w}>{w}</div>
               ))}
             </div>
             <button className="btn" onClick={() => act('warnings.dismiss')}>
+              확인
+            </button>
+          </div>
+        )}
+        {state.lastCrash && !state.lastCrash.seen && !state.warnings.length && !newBuild && (
+          <div className="warn-banner" role="alert">
+            <div className="warn-text">
+              <div>지난번에 앱이 갑자기 꺼졌어요 ({new Date(state.lastCrash.at).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })}쯤).</div>
+              <div>{state.lastCrash.why ? state.lastCrash.why.split('\n')[0].slice(0, 200) : 'PC가 꺼지면서 같이 꺼진 거라면 넘어가도 돼요.'}</div>
+            </div>
+            <button
+              className="btn"
+              onClick={() => {
+                setPanel('report');
+                void act('crash.seen');
+              }}
+            >
+              기록 보기
+            </button>
+            <button className="btn ghost" onClick={() => act('crash.seen')}>
               확인
             </button>
           </div>
@@ -489,8 +546,10 @@ function QuickOpen({ onClose }: { onClose: () => void }) {
     onClose();
     void openFile(rel);
   };
+  const back = useRef<HTMLDivElement>(null);
+  useModalKeys(back, onClose);
   return (
-    <div className="modal-back quick" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div ref={back} className="modal-back quick" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal quick-open" role="dialog" aria-label="파일 열기">
         <input
           className="inp"
@@ -503,10 +562,7 @@ function QuickOpen({ onClose }: { onClose: () => void }) {
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              onClose();
-            } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
               e.preventDefault();
               const d = e.key === 'ArrowDown' ? 1 : -1;
               if (shown.length) setIdx((i) => (i + d + shown.length) % shown.length);
@@ -547,9 +603,11 @@ const SHORTCUTS: [string, string][] = [
 ];
 
 function KeysHelp({ onClose }: { onClose: () => void }) {
+  const back = useRef<HTMLDivElement>(null);
+  useModalKeys(back, onClose);
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal dialog" role="dialog" aria-label="단축키" tabIndex={-1} ref={(el) => el?.focus()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
+    <div ref={back} className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal dialog" role="dialog" aria-label="단축키" tabIndex={-1} ref={(el) => el?.focus()}>
         <h2>단축키</h2>
         <table className="keys">
           <tbody>
@@ -584,10 +642,11 @@ function BranchChip() {
   }, [gv, state.room?.projectDir]);
   if (!st?.isRepo) return null;
   return (
-    <button className="branch-chip" title={`브랜치${st.upstream ? ` · 원격 ${st.upstream}` : ''} · 바뀐 파일 ${st.files.length}개 (누르면 변경 탭)`} onClick={() => showTab('diff')}>
-      ⎇ {st.detached ? '(브랜치 아님)' : st.branch}
-      {st.files.length > 0 && ` · ${st.files.length}`}
-      {st.ahead > 0 && ` ↑${st.ahead}`}
+    <button className="head-btn branch-chip" title={`브랜치${st.upstream ? ` · 원격 ${st.upstream}` : ''} · 바뀐 파일 ${st.files.length}개 (누르면 변경 탭)`} onClick={() => showTab('diff')}>
+      <Icon name="branch" />
+      <span>{st.detached ? '(브랜치 아님)' : st.branch}</span>
+      {st.files.length > 0 && <span className="count">변경 {st.files.length}</span>}
+      {st.ahead > 0 && <span className="ahead">↑{st.ahead}</span>}
     </button>
   );
 }
@@ -600,9 +659,15 @@ function ProjectMenu({ onPick, onClose }: { onPick: () => void; onClose: () => v
     await act('project.open', { dir });
   };
   return (
-    <div className="mention-pop" style={{ top: 34, bottom: 'auto', left: 0, width: 420, padding: 8 }} onMouseLeave={onClose}>
-      <button className="btn primary" style={{ width: '100%', marginBottom: 8 }} onClick={onPick}>
-        폴더 선택…
+    <>
+      <button
+        className="btn primary"
+        onClick={() => {
+          onClose();
+          onPick();
+        }}
+      >
+        폴더 고르기
       </button>
       <div className="row" style={{ marginBottom: 8 }}>
         <input className="inp" placeholder="경로 붙여넣기 (예: C:\Users\...\MyGame)" value={path} onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && path && open(path)} />
@@ -610,15 +675,17 @@ function ProjectMenu({ onPick, onClose }: { onPick: () => void; onClose: () => v
           열기
         </button>
       </div>
-      {!!state.config?.recentProjects.length && <div className="hint pm-head">최근 프로젝트</div>}
+      {!!state.config?.recentProjects.length && <div className="menu-text">최근 프로젝트</div>}
       {(state.config?.recentProjects ?? []).map((p) => (
-        <div key={p} onClick={() => open(p)} title={p}>
-          🕘 <RecentPath dir={p} />
-        </div>
+        <button key={p} type="button" onClick={() => open(p)} title={p}>
+          <RecentPath dir={p} />
+        </button>
       ))}
-    </div>
+    </>
   );
 }
+
+const folderName = (dir: string) => dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || dir;
 
 /** A recent project as its folder name, then the folder it is in (the end of that path when it is cut). */
 function RecentPath({ dir }: { dir: string }) {
@@ -642,12 +709,12 @@ function Welcome({ onPick, onGuide }: { onPick: () => void; onGuide: () => void 
           <Mascot pose="star" size={128} />
           <div>
             <h1>여러 AI 에이전트와 함께 개발하기</h1>
-            <p>프로젝트 폴더를 열면 Claude, Gemini 같은 에이전트들이 한 대화방에서 서로 의견을 나누고 코드를 고쳐요.</p>
+            <p>프로젝트 폴더를 열면 Claude, GPT, Gemini 같은 AI들이 한 대화방에서 서로 의견을 나누고 코드를 고쳐요.</p>
           </div>
         </div>
         <div className="row">
           <button className="btn primary" onClick={onPick}>
-            📁 프로젝트 폴더 열기
+            프로젝트 폴더 열기
           </button>
           <input className="inp" placeholder="또는 경로 붙여넣기" value={path} onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && path && act('project.open', { dir: path })} />
           <button className="btn" disabled={!path} onClick={() => act('project.open', { dir: path })}>
@@ -674,14 +741,18 @@ function Welcome({ onPick, onGuide }: { onPick: () => void; onGuide: () => void 
 
 function Dialog({ d, done }: { d: DialogState; done: (v: string | boolean | null) => void }) {
   const [value, setValue] = useState(d.input?.value ?? '');
-  const okRef = useRef<HTMLButtonElement>(null);
+  const back = useRef<HTMLDivElement>(null);
+  const first = useRef<HTMLButtonElement>(null);
+  const cancel = () => done(d.input ? null : false);
+  useModalKeys(back, cancel);
+  // Something that can't be taken back starts on 「취소」: an Enter meant for the message box must not confirm it.
   useEffect(() => {
-    if (!d.input) okRef.current?.focus();
+    if (!d.input) first.current?.focus();
   }, []);
   const ok = () => done(d.input ? value : true);
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && done(d.input ? null : false)}>
-      <div className="modal dialog" role="dialog" aria-label={d.title} onKeyDown={(e) => e.key === 'Escape' && done(d.input ? null : false)}>
+    <div ref={back} className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && cancel()}>
+      <div className="modal dialog" role="dialog" aria-modal="true" aria-label={d.title}>
         <h2>{d.title}</h2>
         {d.body && <p className="dialog-body">{d.body}</p>}
         {d.input && (
@@ -697,10 +768,10 @@ function Dialog({ d, done }: { d: DialogState; done: (v: string | boolean | null
         )}
         <div className="modal-foot">
           <div className="spacer" />
-          <button className="btn" onClick={() => done(d.input ? null : false)}>
+          <button ref={d.danger ? first : undefined} className="btn" onClick={cancel}>
             취소
           </button>
-          <button ref={okRef} className={`btn ${d.danger ? 'danger-fill' : 'primary'}`} disabled={!!d.input && !value.trim()} onClick={ok}>
+          <button ref={d.danger ? undefined : first} className={`btn ${d.danger ? 'danger-fill' : 'primary'}`} disabled={!!d.input && !value.trim()} onClick={ok}>
             {d.ok ?? '확인'}
           </button>
         </div>

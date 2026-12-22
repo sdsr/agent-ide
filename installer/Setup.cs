@@ -1,13 +1,14 @@
-// AgentIDE-Setup-x.y.z.exe: a per-user installer. The app (Node runtime, server, UI, node_modules) is a zip
+// Ai-De-Setup-x.y.z.exe: a per-user installer. The app (Node runtime, server, UI, node_modules) is a zip
 // appended to this exe: [exe][zip][version: 32 bytes][zip length: int64][magic: 8 bytes].
-//   (no args)          ask, install to %LOCALAPPDATA%\Programs\AgentIDE, add Start menu and desktop shortcuts
+//   (no args)          ask, install to %LOCALAPPDATA%\Programs\Ai-De, add Start menu and desktop shortcuts
 //   /S                 no questions
 //   /dir=PATH          install folder
 //   /shortcuts=PATH    put the shortcut in PATH instead of Start menu + desktop ("none": no shortcut)
-//   /regname=NAME      uninstall entry name (default AgentIDE); /noreg skips it
+//   /regname=NAME      uninstall entry name (default Ai-De); /noreg skips it
+//   /replaces=PATH     an install under the app's earlier name to remove (default, without /dir=: Programs\AgentIDE)
 //   /update            replace the app files only (used by the in-app updater)
 //   /wait=PID          wait for that process to exit first
-//   /relaunch -- ARGS  start AgentIDE.exe ARGS when done
+//   /relaunch -- ARGS  start Ai-De.exe ARGS when done
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -22,13 +23,15 @@ using Microsoft.Win32;
 
 static class Setup
 {
-    const string Magic = "AGIDEPK1";
+    const string Magic = "AIDEPKG1";
 
     static string[] Args;
     static bool Silent, Update, Relaunch, NoReg;
     /// <summary>App windows of this install were open when the install started.</summary>
     static bool HadWindows;
     static string Dir, ShortcutsOpt, RegName, Version = "?";
+    /// <summary>An install under the app's earlier name that this one replaces, or null.</summary>
+    static string OldDir;
     static int WaitPid;
 
     [STAThread]
@@ -42,6 +45,10 @@ static class Setup
         NoReg = Common.Has(args, "/noreg");
         Dir = Common.Opt(args, "/dir=") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", Common.AppId);
         Dir = Path.GetFullPath(Dir).TrimEnd('\\');
+        OldDir = Common.Opt(args, "/replaces=");
+        if (OldDir == null && !Update && Common.Opt(args, "/dir=") == null) OldDir = Path.Combine(Path.GetDirectoryName(Dir), Common.OldAppId);
+        // Only a folder the installer made (as in Launcher.Uninstall).
+        if (OldDir != null && !(File.Exists(Path.Combine(OldDir, "install.ini")) && File.Exists(Path.Combine(OldDir, "app", "RELEASE.json")))) OldDir = null;
         ShortcutsOpt = Common.Opt(args, "/shortcuts=");
         RegName = Common.Opt(args, "/regname=") ?? Common.AppId;
         int.TryParse(Common.Opt(args, "/wait=") ?? "0", out WaitPid);
@@ -55,7 +62,7 @@ static class Setup
             if (!Ui.Ask(msg, Common.AppName + " 설치", Ui.Kind.Question, true)) return 1;
         }
 
-        if (!Update && WaitPid == 0 && (Common.AnyNodeIn(Dir) || Common.AnyWindowIn(Dir)))
+        if (!Update && WaitPid == 0 && (Running(Dir) || (OldDir != null && Running(OldDir))))
         {
             if (!Silent && !Ui.Ask(Common.AppName + "가 실행 중이에요. 닫고 계속할까요?\n진행 중인 대화 턴은 멈춰요.", Common.AppName + " 설치", Ui.Kind.Warning, true))
                 return 1;
@@ -73,7 +80,7 @@ static class Setup
                 {
                     try { Install(delegate (string s) { f.BeginInvoke((Action)delegate { status.Text = s; }); }); }
                     catch (Exception e) { error = e.Message; }
-                    f.BeginInvoke((Action)delegate { f.Close(); });
+                    f.BeginInvoke((Action)delegate { Ui.EndProgress(f); });
                 });
                 t.IsBackground = true;
                 t.Start();
@@ -91,12 +98,14 @@ static class Setup
         return 0;
     }
 
+    static bool Running(string dir) { return Common.AnyNodeIn(dir) || Common.AnyWindowIn(dir); }
+
     static int Fail(string msg)
     {
         if (!Silent) Ui.Ask(msg, Common.AppName, Ui.Kind.Error, false);
         else Console.Error.WriteLine(msg);
         // An update that failed must not leave the user without a running app.
-        if (Relaunch && File.Exists(Path.Combine(Dir, "AgentIDE.exe"))) Start(RelaunchArgs());
+        if (Relaunch && File.Exists(Path.Combine(Dir, "Ai-De.exe"))) Start(RelaunchArgs());
         return 2;
     }
 
@@ -114,7 +123,7 @@ static class Setup
 
     static void Start(string[] args)
     {
-        ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Dir, "AgentIDE.exe"), Common.JoinArgs(args));
+        ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Dir, "Ai-De.exe"), Common.JoinArgs(args));
         psi.UseShellExecute = false;
         psi.WorkingDirectory = Dir;
         try { Process.Start(psi); } catch { }
@@ -169,11 +178,13 @@ static class Setup
             if (!Update) Common.CloseWindowsIn(Dir);
             Common.StopNodeIn(Dir);
         }
+        // Its server must be gone before the new one starts: that one moves the settings folder.
+        if (OldDir != null) { Common.CloseWindowsIn(OldDir); Common.StopNodeIn(OldDir); }
 
         Directory.CreateDirectory(Dir);
         string staging = Path.Combine(Dir, ".staging");
         if (Directory.Exists(staging)) Directory.Delete(staging, true);
-        string zip = Path.Combine(Path.GetTempPath(), "agentide-setup-" + Guid.NewGuid().ToString("N") + ".zip");
+        string zip = Path.Combine(Path.GetTempPath(), "ai-de-setup-" + Guid.NewGuid().ToString("N") + ".zip");
         try
         {
             say("파일을 준비하는 중…");
@@ -216,7 +227,7 @@ static class Setup
                     if (Directory.Exists(cur)) { Directory.Move(cur, old); moved.Add(new string[] { cur, old }); }
                     Directory.Move(Path.Combine(staging, name), cur);
                 }
-                File.Copy(Path.Combine(staging, "AgentIDE.exe"), Path.Combine(Dir, "AgentIDE.exe"), true);
+                File.Copy(Path.Combine(staging, "Ai-De.exe"), Path.Combine(Dir, "Ai-De.exe"), true);
             }
             catch
             {
@@ -257,6 +268,7 @@ static class Setup
             foreach (string l in links) { try { MakeShortcut(l); made.Add(l); } catch { } }
             File.WriteAllText(ini, "version=" + Version + "\r\nshortcuts=" + string.Join("|", made.ToArray()) + "\r\nregname=" + (NoReg ? "" : RegName) + "\r\n", new UTF8Encoding(false));
             if (!NoReg) WriteUninstallEntry();
+            if (OldDir != null) RemoveOldInstall(made);
         }
         else
         {
@@ -276,15 +288,8 @@ static class Setup
                 }
                 catch { }
             }
-            string links;
-            string renamedLinks = null;
-            if (info.TryGetValue("shortcuts", out links) && links.Length > 0) renamedLinks = RenameOldShortcuts(links);
             List<string> lines = new List<string>();
-            foreach (string line in File.ReadAllLines(ini))
-            {
-                if (line.StartsWith("version=")) continue;
-                lines.Add(renamedLinks != null && line.StartsWith("shortcuts=") ? "shortcuts=" + renamedLinks : line);
-            }
+            foreach (string line in File.ReadAllLines(ini)) if (!line.StartsWith("version=")) lines.Add(line);
             lines.Insert(0, "version=" + Version);
             File.WriteAllLines(ini, lines.ToArray(), new UTF8Encoding(false));
         }
@@ -311,28 +316,29 @@ static class Setup
         catch { return false; }
     }
 
-    /// <summary>Shortcuts an earlier version made under an old name (Common.OldNames) get the app's current name. Returns the new list for install.ini.</summary>
-    static string RenameOldShortcuts(string links)
+    /// <summary>
+    /// Removes the install under the app's earlier name once the new one is in place: its shortcuts (not those just
+    /// made: the names can be the same), uninstall entry and files. The settings are elsewhere; the app moves them.
+    /// </summary>
+    static void RemoveOldInstall(List<string> made)
     {
-        List<string> now = new List<string>();
-        foreach (string l in links.Split('|'))
+        Dictionary<string, string> info = Common.ReadIni(Path.Combine(OldDir, "install.ini"));
+        string v;
+        if (info.TryGetValue("shortcuts", out v))
+            foreach (string l in v.Split('|'))
+                if (l.Length > 0 && !made.Exists(delegate (string m) { return string.Equals(m, l, StringComparison.OrdinalIgnoreCase); }))
+                    try { File.Delete(l); } catch { }
+        if (info.TryGetValue("regname", out v) && v.Length > 0 && (NoReg || !string.Equals(v, RegName, StringComparison.OrdinalIgnoreCase)))
+            try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + v, false); } catch { }
+        foreach (string name in new string[] { "app", "runtime", "window" })
         {
-            if (l.Length == 0) continue;
-            if (!IsOldShortcut(l) || !File.Exists(l)) { now.Add(l); continue; }
-            string renamed = Path.Combine(Path.GetDirectoryName(l), Common.AppName + ".lnk");
-            try { MakeShortcut(renamed); } catch { now.Add(l); continue; }
-            now.Add(renamed);
-            try { File.Delete(l); } catch { now.Add(l); }
+            string d = Path.Combine(OldDir, name);
+            if (Directory.Exists(d)) DeleteLater(d);
         }
-        return string.Join("|", now.ToArray());
-    }
-
-    static bool IsOldShortcut(string lnk)
-    {
-        string name = Path.GetFileName(lnk);
-        foreach (string old in Common.OldNames)
-            if (string.Equals(name, old + ".lnk", StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
+        foreach (string name in new string[] { Common.OldAppId + ".exe", "install.ini" })
+            try { File.Delete(Path.Combine(OldDir, name)); } catch { }
+        // Only when nothing else is in it.
+        try { Directory.Delete(OldDir); } catch { }
     }
 
     static void DeleteLater(string dir)
@@ -356,7 +362,7 @@ static class Setup
         object shell = Activator.CreateInstance(t);
         object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
         Type st = sc.GetType();
-        string exe = Path.Combine(Dir, "AgentIDE.exe");
+        string exe = Path.Combine(Dir, "Ai-De.exe");
         st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { exe });
         st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { Dir });
         st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { exe + ",0" });
@@ -368,7 +374,7 @@ static class Setup
     {
         using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + RegName))
         {
-            string exe = Path.Combine(Dir, "AgentIDE.exe");
+            string exe = Path.Combine(Dir, "Ai-De.exe");
             k.SetValue("DisplayName", Common.AppName);
             k.SetValue("DisplayVersion", Version);
             k.SetValue("Publisher", Common.AppName);

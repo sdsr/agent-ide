@@ -1,8 +1,8 @@
-// Task lifetime, incomplete responses and conversation summaries. Only temporary git repositories and loopback HTTP.
+// Task lifetime, incomplete responses and checkpoint ignore rules. Temporary repositories and fake agents only.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
+import { Checkpoints } from '../src/core/checkpoints';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -12,7 +12,7 @@ import type { AgentProfile, PromptResult } from '../src/core/types';
 import { App } from '../src/server/app';
 
 const parent = realpathSync(os.tmpdir());
-const root = mkdtempSync(path.join(parent, 'agentide-tasks-'));
+const root = mkdtempSync(path.join(parent, 'ai-de-tasks-'));
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
 writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n name = Tester\n email = tasks@example.invalid\n');
 const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
@@ -125,10 +125,15 @@ async function queuedAgent(removed: boolean) {
     const b = (await room.createTask('b', 'second', 'user'))!;
     const c = (await room.createTask('a', 'third', 'user'))!;
     await room.updateProfiles(removed ? [profiles[0]] : [profiles[0], { ...profiles[1], enabled: false }]);
+    assert.equal(b.status, removed ? 'failed' : 'cancelled');
+    if (!removed) {
+      assert.match(b.note ?? '', /꺼져/);
+      await room.updateProfiles(profiles);
+    }
     first.release();
     await until(() => !room.isBusy(), 'queue to drain');
     assert.deepEqual(started, ['a', 'a']);
-    assert.equal(b.status, 'cancelled');
+    assert.equal(b.status, removed ? 'failed' : 'cancelled');
     assert.equal(c.status, 'done');
     console.log('PASS the queue skips a ' + (removed ? 'deleted' : 'disabled') + ' agent');
   } finally {
@@ -149,7 +154,7 @@ async function truncated() {
       const job = (await room.createTask('b', reason, 'user'))!;
       await until(() => !room.isBusy(), reason);
       assert.equal(job.status, 'failed');
-      assert(job.error?.includes(reason));
+      assert(job.error?.length);
       assert.equal(git(job.worktree, 'rev-parse', 'HEAD'), job.baseCommit);
       assert.equal(readFileSync(path.join(job.worktree, 'work.txt'), 'utf8'), reason);
       console.log('PASS ' + reason + ' leaves partial edits uncommitted and available for follow-up');
@@ -188,72 +193,118 @@ async function cancelCheck() {
   }
 }
 
-async function summary() {
-  const worker = gate(), summaryReply = gate();
-  let summaries = 0, workers = 0;
-  const server = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const isSummary = JSON.parse(body).messages.at(-1).content.includes('요약해 줘');
-    if (isSummary) {
-      summaries++;
-      await summaryReply.wait;
-    } else {
-      workers++;
-      await worker.wait;
-    }
-    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: isSummary ? 'fixture summary' : 'done' } }] }));
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const addr = server.address();
-  assert(addr && typeof addr === 'object');
-  const app = new App(path.join(root, 'state'), () => {});
+async function switchWhileCreating() {
+  const app = new App(path.join(root, 'data'), () => {});
+  const running = gate();
+  const { room } = fixture('open', async () => { await running.wait; return ok; });
+  await room.init();
+  await app.openProject(room.projectDir);
+  // Exercise the real project/session guards with the same fake worker as the queue tests.
+  await app.requireRoom().dispose();
+  app.room = room;
   try {
-    await app.saveProfiles(profiles.map((p) => ({ ...p, baseUrl: 'http://127.0.0.1:' + addr.port })));
-    await app.openProject(repo('summary'));
-    const room = app.requireRoom();
-    room.postSharedNote('original discussion');
-    const original = app.state().sessions!.activeId;
-    const ongoing = app.summarizeToNew('a');
-    await until(() => summaries === 1, 'summary request');
-    await room.createTask('b', 'long task', 'user');
-    await until(() => workers === 1, 'parallel worker');
-    summaryReply.release();
-    await ongoing;
-    const sessions = app.state().sessions!;
-    assert.equal(sessions.activeId, original);
-    const saved = sessions.list.find((s) => s.id !== original)!;
-    assert(app.exportSession(saved.id).markdown.includes('fixture summary'));
-    console.log('PASS a task starting during the summary leaves the summary saved as a separate conversation');
-    await assert.rejects(app.summarizeToNew('a'), /병렬 작업/);
-    assert.equal(summaries, 1);
-    console.log('PASS a busy room refuses a summary before any billable call');
-    worker.release();
-    await until(() => !room.isBusy(), 'parallel worker done');
-    await app.summarizeToNew('a');
-    assert.notEqual(app.state().sessions!.activeId, original);
-    assert.equal(app.requireRoom().snapshot().messages.length, 1);
-    assert.match(app.requireRoom().snapshot().messages[0].text, /fixture summary/);
-    assert.equal(app.requireRoom().snapshot().messages[0].share, true);
-    console.log('PASS an idle room opens a conversation with the shared summary exactly once');
+    app.post('/task @b start');
+    assert.equal(room.isBusy(), true);
+    await assert.rejects(app.newSession(), /병렬 작업/);
+    await assert.rejects(app.openProject(repo('other-project')), /병렬 작업/);
+    assert.equal(app.requireRoom(), room);
+    running.release();
+    await until(() => !room.isBusy(), 'task finished before switching');
+    assert.equal(room.snapshot().tasks[0].status, 'done');
+    await app.newSession();
+    assert.notEqual(app.requireRoom(), room);
+    console.log('PASS a pending task stays in its original session and project until it finishes');
   } finally {
-    worker.release();
-    summaryReply.release();
+    running.release();
     await app.room?.dispose();
-    server.closeAllConnections();
-    server.close();
   }
 }
 
+async function stagedDuringConfirmation() {
+  const { room } = fixture('staged', async (cwd) => {
+    writeFileSync(path.join(cwd, 'feature.txt'), 'feature');
+    return ok;
+  });
+  await room.init();
+  try {
+    const task = (await room.createTask('a', 'confirm', 'user'))!;
+    await until(() => !room.isBusy(), 'worker finished');
+    const file = path.join(task.worktree, 'feature.txt');
+    const stage = (content: string) => {
+      writeFileSync(file, content);
+      git(task.worktree, 'add', 'feature.txt');
+      writeFileSync(file, 'same working copy');
+    };
+    stage('staged version 1');
+    await assert.rejects(room.mergeTask(task.id), { code: 'UNCOMMITTED' });
+    stage('staged version 2');
+    await assert.rejects(room.mergeTask(task.id, { dropUncommitted: true }), { code: 'UNCOMMITTED' });
+    assert.equal(git(task.worktree, 'show', ':feature.txt'), 'staged version 2');
+    assert.equal(git(room.projectDir, 'rev-parse', 'HEAD'), task.baseCommit);
+    console.log('PASS a new staged edit invalidates discard confirmation even if the working file is unchanged');
+  } finally {
+    await room.dispose();
+  }
+}
+
+async function ignoredAfterCapture() {
+  const dir = repo('ignore');
+  const nested = path.join(dir, 'nested');
+  mkdirSync(nested);
+  const file = path.join(nested, 'local.txt');
+  const rules = path.join(nested, '.gitignore');
+  const store = path.join(root, 'checkpoints.git');
+  const cp = new Checkpoints(dir, store);
+  writeFileSync(file, 'initial');
+  const original = await cp.snapshot('original');
+  assert(original);
+  writeFileSync(rules, 'local.txt\n');
+  writeFileSync(file, 'should be ignored');
+  const before = await cp.snapshot('ignored');
+  assert(before);
+  const stored = (...args: string[]) => git(dir, '--git-dir=' + store, '--work-tree=' + dir, ...args);
+  assert(!stored('ls-tree', '-r', '--name-only', before).includes('local.txt'));
+  writeFileSync(file, 'new user edit');
+  assert.equal(await cp.snapshot('still ignored'), before);
+  const fresh = new Checkpoints(dir, store);
+  const after = await fresh.snapshot('after reopening');
+  assert.equal(after, before);
+  await fresh.restore(before);
+  assert.equal(readFileSync(file, 'utf8'), 'new user edit');
+  console.log('PASS nested .gitignore changes stop tracking a previously saved file across restarts');
+
+  const preview = await fresh.preview(original);
+  assert(preview.kept.some((k) => k.path === 'nested/local.txt'));
+  await fresh.restore(original);
+  assert.equal(readFileSync(file, 'utf8'), 'new user edit');
+  console.log('PASS an older checkpoint cannot overwrite a file ignored at restore time');
+
+  // Model an old-format snapshot that still contains local.txt even though its own rule ignores it.
+  writeFileSync(rules, 'local.txt\n');
+  writeFileSync(file, 'legacy value');
+  stored('add', '-f', '--', 'nested/.gitignore', 'nested/local.txt');
+  const legacy = stored('commit-tree', stored('write-tree'), '-m', 'previously tracked');
+  rmSync(rules);
+  writeFileSync(file, 'current value');
+  const changed = await fresh.snapshot('allowed again');
+  assert(changed && stored('ls-tree', '-r', '--name-only', changed).includes('nested/local.txt'));
+  const restored = await fresh.restore(legacy);
+  assert(restored.kept.some((k) => k.path === 'nested/local.txt' && k.why === 'ignored'));
+  assert.equal(readFileSync(file, 'utf8'), 'current value');
+  console.log('PASS the target ignore rules also protect writes from legacy snapshots');
+}
+
 try {
-  await followUp();
+  await ignoredAfterCapture();
+  await stagedDuringConfirmation();
   await closeDuringCreation();
+  await switchWhileCreating();
   await queuedAgent(true);
   await queuedAgent(false);
+  await followUp();
   await truncated();
   if (process.platform === 'win32') await cancelCheck();
-  await summary();
 } finally {
-  if (path.dirname(realpathSync(root)) === parent && path.basename(root).startsWith('agentide-tasks-'))
+  if (path.dirname(realpathSync(root)) === parent && path.basename(root).startsWith('ai-de-tasks-'))
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 }

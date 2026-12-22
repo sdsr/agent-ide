@@ -4,14 +4,17 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 const watch = process.argv.includes('--watch');
-const version = process.env.AGENTIDE_VERSION || JSON.parse(readFileSync('package.json', 'utf8')).version;
+const version = process.env.AI_DE_VERSION || JSON.parse(readFileSync('package.json', 'utf8')).version;
 mkdirSync('dist/ui', { recursive: true });
 cpSync('src/ui/index.html', 'dist/ui/index.html');
-cpSync('installer/agentide.ico', 'dist/ui/favicon.ico');
+cpSync('installer/ai-de.ico', 'dist/ui/favicon.ico');
 // Pictures (the mascot), served from /assets/.
 cpSync('src/ui/assets', 'dist/ui/assets', { recursive: true });
 
-// The commit this build came from: AgentIDE.cmd rebuilds when it differs from HEAD, and open windows reload when it changes.
+// The settings the app starts Qwen Code with (core/providers.ts).
+cpSync('src/core/qwen-settings.json', 'dist/qwen-settings.json');
+
+// The commit this build came from: Ai-De.cmd rebuilds when it differs from HEAD, and open windows reload when it changes.
 let buildId;
 try {
   buildId = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
@@ -32,7 +35,7 @@ const server = {
   logLevel: 'info',
 };
 
-// AgentIDE's own MCP server (ask_agent), run by agents as a separate node process.
+// Ai-De's own MCP server (ask_agent), run by agents as a separate node process.
 const bridge = {
   entryPoints: ['src/bridge/mcp-bridge.ts'],
   bundle: true,

@@ -1,11 +1,12 @@
-// AgentIDE.Pty.exe: runs a shell in a Windows pseudo console (ConPTY) for the app's terminal tab. C# 5 (the csc.exe
+// Ai-De.Pty.exe: runs a shell in a Windows pseudo console (ConPTY) for the app's terminal tab. C# 5 (the csc.exe
 // that ships with Windows), no other dependencies.
 //
-//   AgentIDE.Pty.exe <cols> <rows> <cwd> <command line>
+//   Ai-De.Pty.exe <cols> <rows> <cwd> <command line>
 //
 // stdout: the pseudo console's output as is (UTF-8 with VT sequences).
 // stdin:  frames of [type: 1 byte][length: 4 bytes LE][payload]. Type 0 is input for the shell (UTF-8), type 1 resizes
-//         (payload: cols, rows as 2-byte LE numbers).
+//         (payload: cols, rows as 2-byte LE numbers), type 2 asks how many programs run in the terminal.
+// stderr: "programs <n>" as the answer to type 2 (the shell itself counts), and errors.
 // The shell and everything it starts run in a job object that ends with this process, so closing stdin, killing this
 // process or its exit leaves nothing behind. The exit code is the shell's.
 using System;
@@ -58,6 +59,13 @@ static class Pty
         public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+    {
+        public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern int CreatePseudoConsole(COORD size, SafeFileHandle hInput, SafeFileHandle hOutput, uint dwFlags, out IntPtr phPC);
     [DllImport("kernel32.dll")]
@@ -88,6 +96,8 @@ static class Pty
     static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, int length);
     [DllImport("kernel32.dll")]
     static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")]
+    static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info, int length, IntPtr returned);
 
     const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     const uint CREATE_SUSPENDED = 0x00000004;
@@ -110,7 +120,7 @@ static class Pty
     {
         if (args.Length < 4)
         {
-            Console.Error.WriteLine("usage: AgentIDE.Pty.exe <cols> <rows> <cwd> <command line>");
+            Console.Error.WriteLine("usage: Ai-De.Pty.exe <cols> <rows> <cwd> <command line>");
             return 2;
         }
         int cols, rows;
@@ -212,6 +222,12 @@ static class Pty
                     else if (head[0] == 1 && len >= 4)
                     {
                         lock (pcLock) if (pc != IntPtr.Zero) ResizePseudoConsole(pc, Size(BitConverter.ToUInt16(body, 0), BitConverter.ToUInt16(body, 2)));
+                    }
+                    else if (head[0] == 2)
+                    {
+                        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION count;
+                        if (job != IntPtr.Zero && QueryInformationJobObject(job, 1, out count, Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), IntPtr.Zero))
+                            Console.Error.WriteLine("programs " + count.ActiveProcesses);
                     }
                 }
             }

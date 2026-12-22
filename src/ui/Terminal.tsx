@@ -4,6 +4,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XTerm } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
+import { Icon } from './icons';
 import { call } from './api';
 import { EmptyState } from './Mascot';
 import { useApp } from './util';
@@ -150,7 +151,7 @@ export function TerminalPanel({ fallback }: { fallback: React.ReactNode }) {
   const { state, act } = useApp();
   const [available, setAvailable] = useState<boolean | null>(null);
   const [shells, setShells] = useState<{ id: string; name: string }[]>([]);
-  const [shell, setShell] = useState(() => localStorage.getItem('agentide.shell') ?? 'powershell');
+  const [shell, setShell] = useState(() => localStorage.getItem('ai-de.shell') ?? 'powershell');
   const [list, setList] = useState<TermInfo[]>(lastList);
   const [current, setCurrent] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
@@ -234,7 +235,7 @@ export function TerminalPanel({ fallback }: { fallback: React.ReactNode }) {
                 close(t.id);
               }}
             >
-              ✕
+              <Icon name="close" size={12} />
             </button>
           </span>
         ))}
@@ -244,7 +245,7 @@ export function TerminalPanel({ fallback }: { fallback: React.ReactNode }) {
           value={shell}
           onChange={(e) => {
             setShell(e.target.value);
-            localStorage.setItem('agentide.shell', e.target.value);
+            localStorage.setItem('ai-de.shell', e.target.value);
           }}
         >
           {shells.map((s) => (
@@ -254,10 +255,10 @@ export function TerminalPanel({ fallback }: { fallback: React.ReactNode }) {
           ))}
         </select>
         <button className="btn small" disabled={opening || !state.room} onClick={open} title="프로젝트 폴더에서 새 터미널을 열어요">
-          {opening ? '여는 중…' : '＋ 새 터미널'}
+          {opening ? '여는 중…' : '새 터미널'}
         </button>
       </div>
-      {list.length === 0 && <EmptyState face>＋ 새 터미널을 누르면 프로젝트 폴더에서 셸이 열려요. 에이전트가 띄운 개발 서버를 직접 돌려 보거나 git, npm 명령을 칠 수 있어요.</EmptyState>}
+      {list.length === 0 && <EmptyState face>「새 터미널」을 누르면 프로젝트 폴더에서 셸이 열려요. 에이전트가 띄운 개발 서버를 직접 돌려 보거나 git, npm 명령을 칠 수 있어요.</EmptyState>}
       {list.map((t) => lives.has(t.id) && <TermView key={t.id} id={t.id} active={t.id === current} />)}
     </div>
   );

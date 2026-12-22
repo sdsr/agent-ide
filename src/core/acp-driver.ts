@@ -1,17 +1,27 @@
 // Generic ACP (Agent Client Protocol) client driver: agy acp, Claude ACP adapter, codex-acp, ...
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { commandIn, oneLine } from './command';
 import { JsonRpcPeer } from './jsonrpc';
-import { killTree, missingProgram, resolveCommand, spawnResolved } from './proc';
-import { acpToolUpdate, formatRawInput, imagesOf } from './tooldetail';
-import { NotSentError, type AgentDriver, type AgentProfile, type DriverEvents, type PlanEntry, type PromptExtra, type PromptResult, type Role, type ToolDetail, type ToolEvent } from './types';
+import { killTree, missingProgram, resolveCommand, spawnResolved, tooOld } from './proc';
+import { acpToolUpdate, formatRawInput, IN_TERMINAL, imagesOf } from './tooldetail';
+import { NotSentError, type AgentDriver, type AgentProfile, type DriverEvents, type PermissionAsk, type PlanEntry, type PromptExtra, type PromptResult, type Role, type ToolDetail, type ToolEvent } from './types';
 
 export { formatRawInput };
 
 declare const __APP_VERSION__: string | undefined;
-const CLIENT_INFO = { name: 'AgentIDE', title: 'Ai-De', version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.0.0' };
+const CLIENT_INFO = { name: 'ai-de', title: 'Ai-De', version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.0.0' };
 /** How long an agent gets to end its turn after session/cancel before its process is killed. */
 export const CANCEL_GRACE_MS = 10000;
+/** What an advisor is told when it ended its turn at a refused request, and how often in one turn. */
+const GO_ON = '방금 하려던 작업은 자문 역할이라 앱이 거부했어. 그 작업은 하지 말고, 지금까지 확인한 내용으로 이어서 답해 줘.';
+const GO_ON_MAX = 3;
+/** More of a printed line than is shown: the log looks for keys in it before it cuts (src/server/log.ts). */
+const LINE_CHARS = 3000;
+/** What an agent is told when the user changed its role while it answered: an advisor from now on, or a leader after all. */
+const NOW_ADVISOR = '방금 사용자가 네 역할을 자문으로 바꿨어. 이제 파일을 고치거나 명령을 실행하지 말고, 지금까지 하고 확인한 내용을 정리해서 답해 줘.';
+const NOW_LEADER = '방금 멈춘 데서 이어서 해 줘.';
 let instances = 0;
 
 /** A way to log in that an agent lists at initialize. terminal: the app runs a command in its terminal tab; agent: the
@@ -36,9 +46,100 @@ function saysAuth(e: any): boolean {
 
 /** Not sent: the agent did nothing with the prompt, so the room keeps its messages for the next turn. */
 function loginNeeded(name: string, e: any): Error {
-  const err: NotSentError & { code?: string } = new NotSentError(`${name}: 로그인이 필요해요. 에이전트 설정 창(왼쪽 에이전트 칸의 이름)의 '로그인'에서 로그인한 뒤 다시 보내 주세요. (${String(e?.message ?? e)})`);
+  const err: NotSentError & { code?: string } = new NotSentError(`${name}: 로그인이 필요해요. 왼쪽 에이전트 이름을 누르고 「설정」의 「로그인」에서 로그인한 뒤 다시 보내 주세요. (${String(e?.message ?? e)})`);
   err.code = 'auth_required';
   return err;
+}
+
+/** What a tool call said when it began, for a request that leaves some of it out: its files, and what it sent as it came. */
+interface CallInfo {
+  paths: string[];
+  raw: RawCall;
+}
+
+/** A field of a tool's input that holds a path (file_path, files), not what goes into the file (file_text) or its kind. */
+const pathField = (k: string): boolean => /path|file/i.test(k) && !/text|content|body|data|diff|encoding|profile|(type|mode|action|kind|format)$/i.test(k);
+
+/** The paths an input names, also in a list of edits, or as names of fields ({ changes: { "src/a.ts": … } }). */
+function namedIn(v: any, isPath = false, depth = 0): unknown[] {
+  if (Array.isArray(v)) return v.flatMap((x) => namedIn(x, isPath, depth));
+  if (!v || typeof v !== 'object') return isPath ? [v] : [];
+  return depth > 8 ? [] : Object.entries(v).flatMap(([k, x]) => [...(/[\\/.]/.test(k) ? [k] : []), ...namedIn(x, pathField(k), depth + 1)]);
+}
+
+/** The files a tool call says it is about: its locations, the files of the changes it shows, and those its input names. */
+function pathsOf(u: any): string[] {
+  const of = (list: any) => (Array.isArray(list) ? list : []).map((x: any) => x?.path);
+  const named = namedIn(u?.rawInput ?? u?.args);
+  return [...new Set([...of(u?.locations), ...of(u?.content), ...named])].filter((p): p is string => typeof p === 'string' && !!p);
+}
+
+/**
+ * A tool call's input and content as they came: two that look alike on a card differ here ("1" and 1, a picture, a
+ * change too long to show). A terminal in it has a new id each time.
+ */
+function rawOf(u: any): RawCall {
+  const input = u?.rawInput ?? u?.args;
+  const content = (Array.isArray(u?.content) ? u.content : []).filter((c: any) => c?.type !== 'terminal');
+  const none = input === undefined || input === null || (typeof input === 'object' && !Object.keys(input).length);
+  return { tool: u?._meta?.claudeCode?.toolName ?? u?.name, input: none ? undefined : JSON.stringify(input), content: content.length ? JSON.stringify(content) : undefined };
+}
+interface RawCall {
+  tool?: string;
+  input?: string;
+  content?: string;
+}
+
+/** A request with what its call sent before; undefined when neither told more than a title and files. */
+const rawKey = (a: RawCall, b?: RawCall): string | undefined =>
+  [a.input, a.content, b?.input, b?.content].some(Boolean) ? JSON.stringify([a.tool, a.input, a.content, b?.tool, b?.input, b?.content]) : undefined;
+
+/** The text has this path, whole: not as the end or the start of another ("a.ts" in "src/a.ts"). */
+function tells(text: string, p: string): boolean {
+  for (let i = text.indexOf(p); i >= 0; i = text.indexOf(p, i + 1))
+    if (!/[\p{L}\p{N}_.\\/-]$/u.test(text.slice(Math.max(0, i - 2), i)) && !/^([\p{L}\p{N}_\\/-]|\.[\p{L}\p{N}_])/u.test(text.slice(i + p.length, i + p.length + 3))) return true;
+  return false;
+}
+
+/**
+ * What a request asks to do, for its card: the tool's input, then the text (Kimi Code's command) and the changes that
+ * say more than it, then the files not named so far. What the request leaves out comes from when the call began.
+ */
+function askedFor(tc: any, paths: string[], cwd: string, began?: ToolDetail): string | undefined {
+  const own = acpToolUpdate(tc).detail;
+  const parts: string[] = [];
+  const add = (s?: string) => s && s !== IN_TERMINAL && !parts.some((p) => p.includes(s)) && parts.push(s);
+  const input = own.input ?? began?.input;
+  add(input);
+  add([own.output, began?.output].find((s) => s && s !== IN_TERMINAL));
+  for (const d of own.diffs ?? began?.diffs ?? []) {
+    const changed = d.text.split('\n').filter((l) => /^[+-]/.test(l));
+    if (!input || !changed.every((l) => input.includes(l.slice(1)))) add(`${d.path}\n${d.text}`);
+  }
+  const said = new Set(paths.filter((p) => parts.some((s) => tells(s, p))).map((p) => path.resolve(cwd, p)));
+  const rest = paths.filter((p) => !said.has(path.resolve(cwd, p)));
+  if (rest.length) parts.push(`파일:\n${rest.map((p) => (p.length > 300 ? `${p.slice(0, 300)}…` : p).replace(/\s+/g, ' ')).join('\n')}`);
+  return parts.join('\n\n') || undefined;
+}
+
+/**
+ * The command a request is about, what the agent says it is for, and what it tells besides. From its input or, where the
+ * request only names its call, from when that began; Kimi Code tells a command as text alone.
+ */
+function commandOf(tc: any, kind: string | undefined, title: string, paths: string[], cwd: string, began?: RawCall, told?: ToolDetail): Pick<PermissionAsk, 'command' | 'about' | 'beside'> {
+  if (kind && kind !== 'execute' && kind !== 'other') return {};
+  const own = tc.rawInput ?? tc.args;
+  const found = commandIn(own) ?? (began?.input ? commandIn(JSON.parse(began.input)) : undefined);
+  if (!found) {
+    if (kind !== 'execute' || began?.input || (own && Object.keys(own).length) || !/^(bash|shell|powershell|terminal|command)\b/i.test(title)) return {};
+    const texts = (Array.isArray(tc.content) ? tc.content : []).map((c: any) => (c?.type === 'content' && c.content?.type === 'text' ? c.content.text : undefined));
+    return texts.length === 1 && typeof texts[0] === 'string' && texts[0].trim() ? { command: texts[0] } : {};
+  }
+  const rest = { ...tc, args: undefined, rawInput: Object.keys(found.rest).length ? found.rest : undefined };
+  const beside = askedFor(rest, paths.filter((p) => !tells(found.command, p)), cwd, told && { ...told, input: undefined });
+  // Claude's adapter tells the description once more as text.
+  const more = beside?.split('\n\n').filter((s) => oneLine(s) !== found.about && s !== found.command).join('\n\n');
+  return { command: found.command, about: found.about, beside: more || undefined };
 }
 
 export class AcpDriver implements AgentDriver {
@@ -49,15 +150,25 @@ export class AcpDriver implements AgentDriver {
   private starting?: Promise<void>;
   private role: Role = 'advisor';
   private appliedMode?: string;
+  /** The mode the agent began its session in, and the role its mode was last set for. */
+  private startMode?: string;
+  private modeRole?: Role;
+  private modeChange: Promise<void> = Promise.resolve();
   /** session/prompt is on the wire. */
   private busy = false;
   /** A prompt() call is under way, its start and mode switch included. */
   private prompting = false;
   private cancelled = false;
+  /** Made an advisor while its prompt ran: that prompt is being ended, and it goes on in the mode of its new role. */
+  private demoted = false;
+  /** Its process was ended for not answering a stop. */
+  private cutOff = false;
   private killTimer?: NodeJS.Timeout;
   private events?: DriverEvents;
   private tools = new Map<string, ToolEvent>();
   private details = new Map<string, ToolDetail>();
+  /** What each tool of this turn said when it began. */
+  private began = new Map<string, CallInfo>();
   /** Images already kept, per tool of this turn. */
   private imagesSeen = new Map<string, Set<string>>();
   private disposed = false;
@@ -121,6 +232,8 @@ export class AcpDriver implements AgentDriver {
 
   /** The ways to log in that the agent listed at initialize. */
   private authMethods: any[] = [];
+  /** A permission request of the running prompt was refused. */
+  private refused = false;
 
   /** Starts the agent and says how it can log in, without opening a session (no prompt, no usage). */
   async loginInfo(): Promise<{ agent: string; methods: LoginMethod[]; status?: 'authenticated' | 'unauthenticated'; account?: string }> {
@@ -156,12 +269,12 @@ export class AcpDriver implements AgentDriver {
     const m = this.authMethods.find((x) => x?.id === methodId);
     if (!m) throw new Error(`${this.profile.name}: 로그인 방법(${methodId})이 없어요`);
     const meta = m._meta?.['terminal-auth'];
+    const own = resolveCommand(this.profile.command ?? '', this.profile.args ?? []);
     const extraEnv: Record<string, string> = {};
-    for (const [k, v] of Object.entries({ ...(this.profile.env ?? {}), ...(m.env ?? {}), ...(meta?.env ?? {}) })) if (typeof v === 'string') extraEnv[k] = v;
+    for (const [k, v] of Object.entries({ ...own.set, ...(this.profile.env ?? {}), ...(m.env ?? {}), ...(meta?.env ?? {}) })) if (typeof v === 'string') extraEnv[k] = v;
     // The terminal quotes for PowerShell, so a .cmd agent's file and args go as they are, not quoted for cmd.exe.
     if (m.type === 'terminal') {
-      const rc = resolveCommand(this.profile.command ?? '', this.profile.args ?? []);
-      const c = rc.plain ?? rc;
+      const c = own.plain ?? own;
       return { file: c.file, args: [...c.args, ...((m.args ?? []) as unknown[]).map(String)], env: extraEnv };
     }
     if (meta?.command) {
@@ -202,7 +315,19 @@ export class AcpDriver implements AgentDriver {
       this.log(`MCP 서버 설정을 만들지 못했어요: ${e?.message ?? e}`);
     }
     if (mcp.length) this.log(`MCP 서버: ${mcp.map((s) => s.name).join(', ')}`);
-    const newSession = (servers: any[]) => Promise.race([rpc.request('session/new', { cwd: this.cwd, mcpServers: servers }, 180000), exited]);
+    const open = (servers: any[]) => Promise.race([rpc.request('session/new', { cwd: this.cwd, mcpServers: servers }, 180000), exited]);
+    // Grok Build lists its saved login as a method (cached_token), to be chosen before a session: nothing is asked.
+    let saved = this.authMethods.some((m) => m?.id === 'cached_token');
+    const newSession = async (servers: any[]) => {
+      try {
+        return await open(servers);
+      } catch (e: any) {
+        if (!saved || !this.child || (e?.code !== -32000 && !saysAuth(e))) throw e;
+        saved = false;
+        await Promise.race([rpc.request('authenticate', { methodId: 'cached_token', _meta: { headless: true } }, 60000), exited]);
+        return await open(servers);
+      }
+    };
     let sess: any;
     try {
       try {
@@ -223,7 +348,8 @@ export class AcpDriver implements AgentDriver {
     this.session = sess;
     this.epoch++;
     const current = sess?.modes?.currentModeId;
-    if (typeof current === 'string') this.appliedMode = current;
+    this.startMode = this.appliedMode = typeof current === 'string' ? current : undefined;
+    this.modeRole = undefined;
     await this.applyModel();
     await this.applyMode();
   }
@@ -235,8 +361,9 @@ export class AcpDriver implements AgentDriver {
     if (!this.profile.command) throw new Error(`${this.profile.name}: 실행 명령이 비어 있어요`);
     // In-turn questions to another agent (ask_agent) can take minutes; Claude Code's MCP client honours this.
     const rc = resolveCommand(this.profile.command, this.profile.args ?? [], { MCP_TOOL_TIMEOUT: '1800000', ...(this.profile.env ?? {}) });
-    const missing = missingProgram(this.profile.name, rc);
+    const missing = missingProgram(this.profile.name, rc) ?? (await tooOld(this.profile.command));
     if (missing) throw new Error(missing);
+    if (this.disposed) throw new Error('이미 종료된 에이전트예요');
     const child = spawnResolved(rc, this.cwd);
     this.child = child;
     // An agent that dies while a message is still being written breaks the pipe. Its exit is reported below; unhandled,
@@ -247,15 +374,21 @@ export class AcpDriver implements AgentDriver {
         if (child.stdin && !child.stdin.destroyed) child.stdin.write(line + '\n');
       },
       { onRequest: (m, p) => this.onRequest(m, p), onNotification: (m, p) => this.onNotification(m, p) },
-      (bad) => this.log(`[stdout] ${bad.slice(0, 300)}`),
+      (bad) => this.log(`[stdout] ${bad.slice(0, LINE_CHARS)}`),
     );
     this.rpc = rpc;
     child.stdout!.setEncoding('utf8');
     child.stdout!.on('data', (d: string) => rpc.feed(d));
     child.stderr!.setEncoding('utf8');
+    // Whole lines, however they arrive: the log looks for keys in each, and would miss one in two halves.
+    let rest = '';
+    const print = (line: string) => line.trim() && this.log(line.slice(0, LINE_CHARS));
     child.stderr!.on('data', (d: string) => {
-      for (const line of d.split(/\r?\n/)) if (line.trim()) this.log(line.slice(0, 500));
+      const lines = (rest + d).split(/\r?\n/);
+      rest = lines.pop()!.slice(0, LINE_CHARS);
+      lines.forEach(print);
     });
+    child.stderr!.on('end', () => print(rest));
     const exited = new Promise<never>((_, reject) => {
       child.on('error', (err) => reject(new Error(`${this.profile.name} 실행 실패: ${err.message}`)));
       child.on('exit', (code) => reject(new Error(`${this.profile.name} 프로세스가 종료됐어요 (코드 ${code})`)));
@@ -284,7 +417,8 @@ export class AcpDriver implements AgentDriver {
     ]);
     this.init = init;
     this.authMethods = Array.isArray(init?.authMethods) ? init.authMethods : [];
-    this.agentInfo = `${init?.agentInfo?.name ?? '?'} ${init?.agentInfo?.version ?? ''}`.trim();
+    // Grok Build says only its version, outside agentInfo.
+    this.agentInfo = `${init?.agentInfo?.name ?? this.profile.name} ${init?.agentInfo?.version ?? init?._meta?.agentVersion ?? ''}`.trim();
     this.log(`연결됨: ${this.agentInfo}`);
     this.imageOk = !!init?.agentCapabilities?.promptCapabilities?.image;
     return { exited };
@@ -342,26 +476,56 @@ export class AcpDriver implements AgentDriver {
     }
   }
 
+  /**
+   * One change of mode at a time: a stopped turn's may still be on its way, and the next turn has to come after it.
+   * Until the agent has confirmed one, its mode is not known.
+   */
   private async applyMode(): Promise<void> {
+    this.modeChange = this.modeChange.then(() => this.changeMode());
+    // The role may change again meanwhile: only the last one counts.
+    for (let last: Promise<void> | undefined; last !== this.modeChange; ) await (last = this.modeChange);
+  }
+
+  /** A role without a mode of its own gets the agent's first one, not what another role left. */
+  private modeFor(role: Role): string | undefined {
+    return this.profile.modes?.[role] || (role === 'advisor' || role !== this.modeRole ? this.startMode : undefined);
+  }
+
+  private async changeMode(): Promise<void> {
     if (!this.rpc || !this.sessionId) return;
-    const want = this.profile.modes?.[this.role];
-    if (!want || want === this.appliedMode) return;
+    const want = this.modeFor(this.role);
+    if (!want || want === this.appliedMode) return void (this.modeRole = this.role);
     const available: any[] = this.session?.modes?.availableModes ?? [];
     if (available.length && !available.some((m) => m.id === want)) {
       this.log(`모드 "${want}"가 없어서 건너뛰어요 (가능: ${available.map((m) => m.id).join(', ')})`);
       return;
     }
+    const [session, role, was] = [this.sessionId, this.role, this.appliedMode];
     try {
-      await this.rpc.request('session/set_mode', { sessionId: this.sessionId, modeId: want }, 30000);
+      this.appliedMode = undefined;
+      await this.rpc.request('session/set_mode', { sessionId: session, modeId: want }, 30000);
+      if (this.sessionId !== session) return;
       this.appliedMode = want;
-      this.log(`모드: ${want} (역할 ${this.role})`);
+      this.modeRole = role;
+      this.log(`모드: ${want} (역할 ${role})`);
     } catch (e: any) {
+      // The agent said no: it is in the mode it was in. Without an answer, that is not known.
+      if (typeof e?.code === 'number' && this.sessionId === session) this.appliedMode ??= was;
       this.log(`모드 설정 실패: ${e.message}`);
     }
   }
 
+  /**
+   * An agent made an advisor while it answers stops at once and goes on as one: in the leader's mode it may edit without
+   * asking, and one that only takes the new mode at its next prompt would do so to the end of this one.
+   */
   async setRole(role: Role): Promise<void> {
+    const stop = this.busy && !this.cancelled && role === 'advisor' && this.role !== 'advisor';
     this.role = role;
+    if (stop) {
+      this.demoted = true;
+      this.interrupt();
+    }
     if (this.sessionId) await this.applyMode();
   }
 
@@ -371,7 +535,7 @@ export class AcpDriver implements AgentDriver {
    */
   private modeProblem(): string | undefined {
     if (this.role !== 'advisor') return undefined;
-    const want = this.profile.modes?.advisor;
+    const want = this.modeFor('advisor');
     if (!want || this.appliedMode === want) return undefined;
     const ids = ((this.session?.modes?.availableModes ?? []) as any[]).map((m) => m?.id).filter(Boolean);
     return (
@@ -385,6 +549,9 @@ export class AcpDriver implements AgentDriver {
     if (this.prompting) throw new NotSentError(`${this.profile.name}은(는) 이미 다른 요청을 처리하는 중이에요`);
     this.prompting = true;
     this.cancelled = false;
+    this.demoted = false;
+    this.cutOff = false;
+    const role = this.role;
     try {
       try {
         await this.start();
@@ -398,20 +565,41 @@ export class AcpDriver implements AgentDriver {
       const bad = this.modeProblem();
       if (bad) throw new NotSentError(bad);
       if (!this.rpc || !this.sessionId) throw new NotSentError('세션이 없어요');
+      // The role changed while the mode was being set: the prompt was written for the one before.
+      if (this.role === 'advisor' && role !== 'advisor') text += `\n\n${NOW_ADVISOR}`;
       this.busy = true;
       this.events = ev;
       this.tools.clear();
       this.details.clear();
+      this.began.clear();
       this.imagesSeen.clear();
+      this.refused = false;
       try {
         const prompt: any[] = [{ type: 'text', text }];
         // Agents that can't take images still get each file's path in the text.
         if (this.imageOk) for (const img of extra?.images ?? []) prompt.push({ type: 'image', mimeType: img.mime, data: img.data });
-        const r: any = await this.rpc.request('session/prompt', { sessionId: this.sessionId, prompt });
+        let r: any = await this.rpc.request('session/prompt', { sessionId: this.sessionId, prompt });
+        // Grok Build and Codex end their turn at a refused request, to hear what to do instead. The app refuses an
+        // advisor's with nobody there to say: it is asked to go on without that, or its answer would be lost.
+        for (let i = 0; i < GO_ON_MAX && (this.demoted || (this.role === 'advisor' && this.refused)) && r?.stopReason === 'cancelled' && !this.cancelled; i++) {
+          this.endKillTimer();
+          await this.applyMode();
+          if (this.cancelled) break;
+          if (!this.rpc || !this.sessionId) throw new Error(`${this.profile.name}이(가) 답하는 중에 꺼졌어요`);
+          if (this.modeProblem()) {
+            ev.onText('\n\n(자문용 모드로 바꾸지 못해서 여기서 멈췄어요.)');
+            break;
+          }
+          this.endKillTimer();
+          const text = !this.demoted ? GO_ON : this.role === 'advisor' ? NOW_ADVISOR : NOW_LEADER;
+          this.refused = this.demoted = false;
+          r = await this.rpc.request('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] });
+        }
         return { stopReason: r?.stopReason ?? 'end_turn' };
       } catch (e: any) {
-        // Killed after ignoring the cancel: that is a stop, not an error.
-        if (this.cancelled) return { stopReason: 'cancelled' };
+        // Killed after ignoring the cancel, or an agent that answers one with an error: that is a stop, not an error.
+        // One that went away by itself while it was made an advisor is.
+        if (this.cancelled || (this.demoted && (this.cutOff || this.child))) return { stopReason: 'cancelled' };
         // -32000 is ACP's "authentication required", but agents use it for other failures too (a quota, a tool):
         // call it a login problem only when the error says so or the agent reports no login. The process goes, so the
         // next turn starts one that reads the login made in between (an agent may read its credentials only once).
@@ -425,14 +613,23 @@ export class AcpDriver implements AgentDriver {
       this.prompting = false;
       this.busy = false;
       this.events = undefined;
-      if (this.killTimer) clearTimeout(this.killTimer);
-      this.killTimer = undefined;
+      this.endKillTimer();
     }
+  }
+
+  private endKillTimer(): void {
+    if (this.killTimer) clearTimeout(this.killTimer);
+    this.killTimer = undefined;
   }
 
   async cancel(): Promise<void> {
     if (!this.prompting) return;
     this.cancelled = true;
+    this.interrupt();
+  }
+
+  /** Asks the agent to end its prompt. */
+  private interrupt(): void {
     if (this.rpc && this.sessionId && this.busy) {
       try {
         this.rpc.notify('session/cancel', { sessionId: this.sessionId });
@@ -447,6 +644,7 @@ export class AcpDriver implements AgentDriver {
         this.killTimer = undefined;
         if (!this.prompting || !this.child) return;
         this.log(`중단 요청에 ${CANCEL_GRACE_MS / 1000}초 동안 응답하지 않아서 프로세스를 끝냈어요`);
+        this.cutOff = true;
         void this.kill();
       }, CANCEL_GRACE_MS);
       this.killTimer.unref?.();
@@ -472,13 +670,14 @@ export class AcpDriver implements AgentDriver {
   async dispose(): Promise<void> {
     this.disposed = true;
     await this.cancel();
-    if (this.killTimer) clearTimeout(this.killTimer);
-    this.killTimer = undefined;
+    this.endKillTimer();
     await this.kill();
   }
 
   private async onRequest(method: string, params: any): Promise<any> {
     if (method === 'session/request_permission') {
+      // After a stop nothing more is allowed, by a card or by what was allowed before.
+      if (this.cancelled || this.demoted) return { outcome: { outcome: 'cancelled' } };
       const ev = this.events;
       const options = (params?.options ?? []).map((o: any) => ({ optionId: String(o.optionId), name: String(o.name ?? o.optionId), kind: String(o.kind ?? '') }));
       if (!ev) {
@@ -486,14 +685,28 @@ export class AcpDriver implements AgentDriver {
         return reject ? { outcome: { outcome: 'selected', optionId: reject.optionId } } : { outcome: { outcome: 'cancelled' } };
       }
       const tc = params?.toolCall ?? {};
-      const raw = tc.rawInput ?? tc.args;
+      // A request may name only the call it is about (Mistral Vibe): the rest was told when the call began.
+      const id = tc.toolCallId ? String(tc.toolCallId) : undefined;
+      const known = id ? this.tools.get(id) : undefined;
+      const began = id ? this.began.get(id) : undefined;
+      const paths = [...new Set([...pathsOf(tc), ...(began?.paths ?? [])])];
+      const title = String(tc.title ?? tc.name ?? known?.title ?? '도구 실행');
+      const kind = tc.kind ?? known?.kind;
+      const told = id ? this.details.get(id) : undefined;
+      const mcpServer = mcpServerOf(tc) ?? known?.mcpServer;
       const choice = await ev.onPermission({
-        title: String(tc.title ?? tc.name ?? '도구 실행'),
-        kind: tc.kind,
-        detail: raw ? formatRawInput(raw) : undefined,
+        title,
+        kind,
+        detail: askedFor(tc, paths, this.cwd, told),
+        ...(mcpServer ? {} : commandOf(tc, kind, title, paths, this.cwd, began?.raw, told)),
+        paths,
+        raw: rawKey(rawOf(tc), began?.raw),
         options,
-        mcpServer: mcpServerOf(tc),
+        mcpServer,
       });
+      // Answered after a stop, or after the prompt it belongs to.
+      if (this.cancelled || this.demoted || this.events !== ev) return { outcome: { outcome: 'cancelled' } };
+      if (!options.find((o: any) => o.optionId === choice)?.kind.startsWith('allow')) this.refused = true;
       return choice ? { outcome: { outcome: 'selected', optionId: choice } } : { outcome: { outcome: 'cancelled' } };
     }
     const err: any = new Error(`지원하지 않는 요청: ${method}`);
@@ -518,6 +731,12 @@ export class AcpDriver implements AgentDriver {
         const id = String(u.toolCallId ?? '');
         const prev = this.tools.get(id);
         const { event, detail } = acpToolUpdate(u, prev, this.details.get(id));
+        const was = this.began.get(id);
+        const raw = rawOf(u);
+        this.began.set(id, {
+          paths: [...new Set([...(was?.paths ?? []), ...pathsOf(u)])],
+          raw: { tool: raw.tool ?? was?.raw.tool, input: raw.input ?? was?.raw.input, content: raw.content ?? was?.raw.content },
+        });
         // Pictures (a browser's screenshot) are kept as files; an update that sends one again doesn't keep it twice.
         const imgs = ev?.onImage ? imagesOf(u) : [];
         if (imgs.length) {

@@ -2,9 +2,12 @@
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { Worker } from 'node:worker_threads';
+import { oneLine } from './command';
 import { isGitName, leaves } from './paths';
-import { killTree, programPath } from './proc';
+import { killTree, onEnded, programPath } from './proc';
+import { cp949Codes, decodeText, encodeText } from './textfile';
 
 export interface ToolDef {
   name: string;
@@ -17,8 +20,11 @@ export interface ToolCtx {
   cwd: string;
   canWrite: boolean;
   /** Ask the room for permission; resolves true when allowed. */
-  ask(kind: 'edit' | 'execute', title: string, detail: string): Promise<boolean>;
+  /** `about`: what the model says a command is for. */
+  ask(kind: 'edit' | 'execute', title: string, detail: string, about?: string): Promise<boolean>;
   signal?: AbortSignal;
+  /** Aborted when the agent becomes an advisor: a command still running ends then, the turn goes on. */
+  writes?: AbortSignal;
   /** For tests: a shorter search_text limit. */
   searchTimeoutMs?: number;
 }
@@ -68,7 +74,7 @@ export const TOOL_DEFS: ToolDef[] = [
     name: 'run_command',
     kind: 'execute',
     description: 'Run a PowerShell command in the working folder and return its output. Needs permission.',
-    parameters: obj({ command: { type: 'string' }, timeout_sec: { type: 'integer', description: 'Default 120, max 600' } }, ['command']),
+    parameters: obj({ command: { type: 'string' }, description: { type: 'string', description: "What the command is for, in a few plain words, in the user's language. The user sees it when asked for permission." }, timeout_sec: { type: 'integer', description: 'Default 120, max 600' } }, ['command']),
   },
 ];
 
@@ -159,7 +165,19 @@ const SEARCH_SRC = `
 const { parentPort, workerData: w } = require('node:worker_threads');
 const fs = require('node:fs');
 const path = require('node:path');
+const { isUtf8 } = require('node:buffer');
 const re = new RegExp(w.pattern, 'i');
+// The same as textfile's decodeCp949, with its table.
+function cp949(b) {
+  let s = '';
+  for (let i = 0; i < b.length; i++) {
+    const c = b[i];
+    const code = c > 0x80 && c < 0xff && b[i + 1] >= 0x41 && b[i + 1] < 0xff ? w.cp949[(c - 0x81) * 190 + b[i + 1] - 0x41] : 0;
+    if (code) i++;
+    s += String.fromCharCode(c < 0x80 ? c : code || 0xfffd);
+  }
+  return s;
+}
 const skip = new Set(w.skip);
 const hits = [];
 function walk(dir) {
@@ -178,7 +196,7 @@ function walk(dir) {
       buf = fs.readFileSync(full);
     } catch { continue; }
     if (buf.subarray(0, 8000).includes(0)) continue;
-    const lines = buf.toString('utf8').split(/\\r?\\n/);
+    const lines = (isUtf8(buf) ? buf.toString('utf8') : cp949(buf)).split(/\\r?\\n/);
     for (let i = 0; i < lines.length && hits.length < w.max; i++) {
       if (re.test(lines[i])) hits.push(path.relative(w.cwd, full).replace(/\\\\/g, '/') + ':' + (i + 1) + ': ' + lines[i].slice(0, 300));
     }
@@ -191,7 +209,7 @@ parentPort.postMessage(hits);
 function searchText(dir: string, pattern: string, cwd: string, signal?: AbortSignal, timeoutMs = SEARCH_TIMEOUT_MS): Promise<string[]> {
   new RegExp(pattern, 'i'); // a broken pattern fails here, with the engine's own message
   return new Promise((resolve, reject) => {
-    const worker = new Worker(SEARCH_SRC, { eval: true, workerData: { dir, pattern, cwd, skip: [...SKIP], max: 100 } });
+    const worker = new Worker(SEARCH_SRC, { eval: true, workerData: { dir, pattern, cwd, skip: [...SKIP], max: 100, cp949: cp949Codes() } });
     let done = false;
     const finish = (settle: () => void) => {
       if (done) return;
@@ -214,27 +232,40 @@ function searchText(dir: string, pattern: string, cwd: string, signal?: AbortSig
   });
 }
 
-function runPowerShell(command: string, cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<ToolResult> {
+function runPowerShell(command: string, cwd: string, timeoutMs: number, signal?: AbortSignal, writes?: AbortSignal): Promise<ToolResult> {
+  if (signal?.aborted) return Promise.resolve({ ok: false, output: '취소됨' });
   return new Promise((resolve) => {
-    const child = spawn(programPath('powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${command}`], { cwd, windowsHide: true });
+    // No input: a command that asks for some ends at once instead of waiting out its time.
+    const child = spawn(programPath('powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${command}`], {
+      cwd,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     let out = '';
-    const add = (d: Buffer) => {
-      out += d.toString('utf8');
+    // Each with its own decoder: a letter cut in two between chunks is put together again.
+    const add = (dec: StringDecoder) => (d: Buffer) => {
+      out += dec.write(d);
       if (out.length > 200_000) out = out.slice(-100_000);
     };
-    child.stdout.on('data', add);
-    child.stderr.on('data', add);
+    child.stdout.on('data', add(new StringDecoder('utf8')));
+    child.stderr.on('data', add(new StringDecoder('utf8')));
     const stop = () => void killTree(child.pid);
+    const demoted = () => {
+      out += '\n[역할이 의견만으로 바뀌어서 종료]';
+      stop();
+    };
     const timer = setTimeout(() => {
       out += `\n[${Math.round(timeoutMs / 1000)}초 시간 초과로 종료]`;
       stop();
     }, timeoutMs);
     signal?.addEventListener('abort', stop, { once: true });
-    child.on('close', (code) => {
+    writes?.addEventListener('abort', demoted, { once: true });
+    onEnded(child, (code, left) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', stop);
+      writes?.removeEventListener('abort', demoted);
       const text = out.length > 20_000 ? '…(앞부분 생략)\n' + out.slice(-20_000) : out;
-      resolve({ ok: code === 0, output: `${text.trim()}\n[종료 코드 ${code}]` });
+      resolve({ ok: code === 0, output: `${text.trim()}\n[종료 코드 ${code}]${left ? ' [이 명령이 켠 프로그램은 계속 돌고 있어. 그 출력은 더 안 보여]' : ''}` });
     });
     child.on('error', (e) => {
       clearTimeout(timer);
@@ -242,6 +273,8 @@ function runPowerShell(command: string, cwd: string, timeoutMs: number, signal?:
     });
   });
 }
+
+const cp949Refusal = 'CP949로 저장된 파일인데 새 내용에 CP949에 없는 글자(이모지 등)가 있어서 쓰지 않았어. 그 글자를 빼고 다시 해 줘';
 
 export function describeCall(name: string, args: any): string {
   switch (name) {
@@ -265,10 +298,15 @@ export function describeCall(name: string, args: any): string {
 export async function runTool(name: string, args: any, ctx: ToolCtx): Promise<ToolResult> {
   const def = TOOL_DEFS.find((d) => d.name === name);
   if (!def) return { ok: false, output: `알 수 없는 도구: ${name}` };
+  const advisorOnly = { ok: false, output: '거부됨: 지금 역할(자문)에서는 파일 수정과 명령 실행을 할 수 없어. 의견만 내 줘.' };
+  /** Asks, and looks once more: the turn may have been stopped, or the role changed, while the question was up. */
+  const refusal = async (kind: 'edit' | 'execute', title: string, detail: string, about?: string): Promise<ToolResult | undefined> => {
+    if (!(await ctx.ask(kind, title, detail, about))) return { ok: false, output: '사용자가 거부했어' };
+    if (ctx.signal?.aborted) return { ok: false, output: '취소됨' };
+    return ctx.canWrite ? undefined : advisorOnly;
+  };
   try {
-    if ((def.kind === 'edit' || def.kind === 'execute') && !ctx.canWrite) {
-      return { ok: false, output: '거부됨: 지금 역할(자문)에서는 파일 수정과 명령 실행을 할 수 없어. 의견만 내 줘.' };
-    }
+    if ((def.kind === 'edit' || def.kind === 'execute') && !ctx.canWrite) return advisorOnly;
     switch (name) {
       case 'list_files': {
         const dir = await readablePath(ctx.cwd, args?.path);
@@ -279,7 +317,8 @@ export async function runTool(name: string, args: any, ctx: ToolCtx): Promise<To
       }
       case 'read_file': {
         const file = await readablePath(ctx.cwd, args?.path);
-        const text = await fs.readFile(file, 'utf8');
+        const bytes = await fs.readFile(file);
+        const text = decodeText(bytes)?.text ?? bytes.toString('utf8');
         const lines = text.split(/\r?\n/);
         const start = Math.max(1, Number(args?.offset) || 1);
         const limit = Math.min(2000, Math.max(1, Number(args?.limit) || 400));
@@ -297,9 +336,14 @@ export async function runTool(name: string, args: any, ctx: ToolCtx): Promise<To
       case 'write_file': {
         const file = await writablePath(ctx.cwd, args?.path);
         const content = String(args?.content ?? '');
-        if (!(await ctx.ask('edit', `쓰기 ${path.relative(ctx.cwd, file)}`, content.slice(0, 4000)))) return { ok: false, output: '사용자가 거부했어' };
+        const no = await refusal('edit', `쓰기 ${path.relative(ctx.cwd, file)}`, content.slice(0, 4000));
+        if (no) return no;
+        // A file already there keeps its encoding.
+        const had = await fs.readFile(file).then(decodeText, () => undefined);
+        const bytes = encodeText(content, had?.encoding ?? 'utf8');
+        if (!bytes) return { ok: false, output: cp949Refusal };
         await fs.mkdir(path.dirname(file), { recursive: true });
-        await fs.writeFile(file, content, 'utf8');
+        await fs.writeFile(file, bytes);
         return { ok: true, output: `썼어: ${path.relative(ctx.cwd, file)} (${content.length}자)` };
       }
       case 'edit_file': {
@@ -318,22 +362,32 @@ export async function runTool(name: string, args: any, ctx: ToolCtx): Promise<To
           }
           return { find, put: asFile(newText), count };
         };
-        const before = locate(await fs.readFile(file, 'utf8'));
+        const read = async () => {
+          const f = decodeText(await fs.readFile(file));
+          if (!f) throw new Error('UTF-8도 CP949도 아닌 파일이라 고치면 내용이 깨져. 고치지 않았어');
+          return f;
+        };
+        const before = locate((await read()).text);
         if (before.count !== 1) return { ok: false, output: `old_text가 정확히 한 번 나와야 해 (지금 ${before.count}번)` };
-        if (!(await ctx.ask('edit', `수정 ${path.relative(ctx.cwd, file)}`, `- ${oldText.slice(0, 1500)}\n+ ${newText.slice(0, 1500)}`))) return { ok: false, output: '사용자가 거부했어' };
+        const no = await refusal('edit', `수정 ${path.relative(ctx.cwd, file)}`, `- ${oldText.slice(0, 1500)}\n+ ${newText.slice(0, 1500)}`);
+        if (no) return no;
         // Read again: the file may have changed while the user was deciding.
-        const text = await fs.readFile(file, 'utf8');
+        const { text, encoding } = await read();
         const at = locate(text);
         if (at.count !== 1) return { ok: false, output: `기다리는 사이에 파일이 바뀌어서 old_text가 이제 ${at.count}번 나와. 다시 읽고 고쳐 줘.` };
-        await fs.writeFile(file, text.replace(at.find, () => at.put), 'utf8');
+        // Written in the encoding it has: as UTF-8, every Korean letter of a CP949 file would be lost.
+        const bytes = encodeText(text.replace(at.find, () => at.put), encoding);
+        if (!bytes) return { ok: false, output: cp949Refusal };
+        await fs.writeFile(file, bytes);
         return { ok: true, output: `수정했어: ${path.relative(ctx.cwd, file)}` };
       }
       case 'run_command': {
         const command = String(args?.command ?? '');
         if (!command.trim()) return { ok: false, output: '명령이 비어 있어' };
-        if (!(await ctx.ask('execute', command.slice(0, 200), command))) return { ok: false, output: '사용자가 거부했어' };
+        const no = await refusal('execute', command.slice(0, 200), command, typeof args?.description === 'string' ? oneLine(args.description) || undefined : undefined);
+        if (no) return no;
         const timeout = Math.min(600, Math.max(5, Number(args?.timeout_sec) || 120)) * 1000;
-        return await runPowerShell(command, ctx.cwd, timeout, ctx.signal);
+        return await runPowerShell(command, ctx.cwd, timeout, ctx.signal, ctx.writes);
       }
     }
     return { ok: false, output: '구현되지 않은 도구' };

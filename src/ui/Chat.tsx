@@ -1,36 +1,118 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
+import { memo, type MouseEvent, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import Markdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { AgentProfile, Attachment, ChatMessage, PermissionRequestInfo, PlanEntry, ToolDetail, ToolEvent } from '../core/types';
+import { isFileLink, linkedFile } from '../core/links';
+import { mdParts } from '../core/mdparts';
+import { QUICK_EMOJI, shownSoFar } from '../core/reactions';
+import type { AgentProfile, Attachment, ChatMessage, PermissionRequestInfo, PlanEntry, ReplyTo, ToolDetail, ToolEvent } from '../core/types';
 import { token } from './api';
+import { Boundary } from './Boundary';
 import { FilesChip, UserRestore } from './Checkpoints';
-import { Mascot } from './Mascot';
-import { Avatar, clearWantedMessage, DiffView, exportConversation, leaderOf, onFocusMessage, onUiCommand, takeWantedMessage, timeText, usageText, useApp } from './util';
+import { Chevron, Icon, type IconName } from './icons';
+import { Mascot, MascotFace } from './Mascot';
+import { PopButton } from './Menu';
+import { ApprovalControl, ModeControl } from './RoomControls';
+import { agentIcon, Avatar, clearWantedMessage, DiffView, exportConversation, leaderOf, onFocusMessage, onUiCommand, profileOf, sendUiCommand, subject, takeWantedMessage, timeText, usageText, useApp, useDraft, useModalKeys, useOneAtATime } from './util';
 
 const KIND_LABEL: Record<string, string> = { edit: '파일 수정', execute: '명령 실행', delete: '삭제', move: '이동', read: '읽기', search: '검색', fetch: '웹', switch_mode: '모드 전환' };
 
+/** What can be done with a message. One object for all of them, the same until the agents change: messages redraw only when they change. */
+interface MessageActs {
+  react: (id: string, emoji: string) => void;
+  reply: (m: ChatMessage) => void;
+  goTo: (id: string) => void;
+  /** Who wrote it, for a reader: '나' or the agent's name. */
+  name: (author: string) => string;
+}
+
+/**
+ * Messages drawn to begin with, from the newest back; the older ones come as the reader goes up. With a long conversation
+ * drawn whole, every letter typed below it took three times as long, and the window twice the memory.
+ */
+const DRAWN = 60;
+
 export function Chat() {
-  const { state } = useApp();
+  const { state, act, toast, openFile } = useApp();
   const room = state.room!;
   const profiles = state.config?.profiles ?? [];
   const listRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
 
+  const [finding, setFinding] = useState(false);
+  const [wanted, setWanted] = useState<string | null>(takeWantedMessage());
+
+  // The first message drawn, by id: the list grows at one end and is cut at the other.
+  const top = useRef<string | undefined>(undefined);
+  const last = useRef<string | undefined>(undefined);
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const all = room.messages;
+  let start = all.findIndex((m) => m.id === top.current);
+  // Gone: the oldest of a very long conversation were dropped, or this is another conversation, which opens at its end.
+  const other = start < 0 && !all.some((m) => m.id === last.current);
+  if (start < 0) start = other ? all.length : 0;
+  if (other || (stick.current && all.length - start > 2 * DRAWN)) start = Math.max(0, all.length - DRAWN);
+  const goal = wanted ? all.findIndex((m) => m.id === wanted) : -1;
+  if (goal >= 0 && goal < start) start = Math.max(0, goal - 10);
+  // Find looks through what is drawn.
+  if (finding) start = 0;
+  /** How far the view was from the end when older messages were put before it: it stays there. */
+  const fromEnd = useRef<number | undefined>(undefined);
+  const older = () => {
+    const el = listRef.current;
+    if (!el || !start) return;
+    fromEnd.current = el.scrollHeight - el.scrollTop;
+    stick.current = false;
+    top.current = all[Math.max(0, start - (all.length - start))].id;
+    redraw();
+  };
+
   const onScroll = () => {
     const el = listRef.current;
-    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!el) return;
+    stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!stick.current && el.scrollTop < 600) older();
   };
   useLayoutEffect(() => {
+    top.current = all[start]?.id;
+    last.current = all.at(-1)?.id;
+    if (other) stick.current = true;
     const el = listRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [room.messages, room.permissions]);
+    if (!el) return;
+    if (fromEnd.current !== undefined) el.scrollTop = el.scrollHeight - fromEnd.current;
+    else if (stick.current) el.scrollTop = el.scrollHeight;
+    fromEnd.current = undefined;
+  }, [room.messages, room.permissions, start]);
+  // The composer grows when a turn ends, over the end of the answer: follow that too.
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const o = new ResizeObserver(() => {
+      if (stick.current) el.scrollTop = el.scrollHeight;
+    });
+    o.observe(el);
+    return () => o.disconnect();
+  }, []);
 
   const byId = useMemo(() => new Map(profiles.map((p) => [p.id, p])), [profiles]);
-  const [finding, setFinding] = useState(false);
   useEffect(() => onUiCommand((c) => c === 'find' && setFinding(true)), []);
 
-  // A search result: scroll to the message once it is in the list and flash it.
-  const [wanted, setWanted] = useState<string | null>(takeWantedMessage());
+  const [, setReply] = useReplyDraft();
+  const now = useRef({ act, setReply, messages: room.messages, toast });
+  now.current = { act, setReply, messages: room.messages, toast };
+  const acts = useMemo<MessageActs>(
+    () => ({
+      react: (id, emoji) => void now.current.act('msg.react', { id, emoji }),
+      reply: (m) => {
+        now.current.setReply({ id: m.id, n: m.n, author: m.author, text: m.text.slice(0, 300) });
+        sendUiCommand('focus-composer');
+      },
+      goTo: (id) => (now.current.messages.some((m) => m.id === id) ? setWanted(id) : now.current.toast('오래돼서 대화에 남아 있지 않은 메시지예요', 'info')),
+      name: (author) => (author === 'user' ? '나' : (byId.get(author)?.name ?? author)),
+    }),
+    [byId],
+  );
+
+  // A search result, or the message a reply answers: scroll to the message once it is in the list and flash it.
   useEffect(() => onFocusMessage(setWanted), []);
   useEffect(() => {
     if (!wanted) return;
@@ -44,13 +126,34 @@ export function Chat() {
     setWanted(null);
   }, [wanted, room.messages]);
 
+  /** A link to a file opens it here: to the browser it would be an address of this app, which has no such page. */
+  const onLink = (e: MouseEvent<HTMLDivElement>) => {
+    const href = (e.target as Element).closest?.('a')?.getAttribute('href');
+    if (href == null) return;
+    // A footnote.
+    if (href.startsWith('#')) {
+      e.preventDefault();
+      return void document.getElementById(decodeURIComponent(href.slice(1)))?.scrollIntoView({ block: 'center' });
+    }
+    const file = linkedFile(href, room.projectDir);
+    if (file === undefined) return;
+    e.preventDefault();
+    if (file) openFile(file);
+    else toast(href ? '프로젝트 안의 파일이 아니라서 여기에서 열 수 없어요' : '주소가 없는 링크예요');
+  };
+
   return (
     <section className="chat">
       {finding && <FindBar listRef={listRef} onClose={() => setFinding(false)} />}
-      <div className="messages" ref={listRef} onScroll={onScroll}>
+      <div className="messages" ref={listRef} onScroll={onScroll} onClick={onLink}>
         {room.messages.length === 0 && <EmptyHint />}
-        {room.messages.map((m) => (
-          <Message key={m.id} m={m} profile={byId.get(m.author)} />
+        {start > 0 && (
+          <button type="button" className="btn small older" onClick={older}>
+            이전 메시지 {start}개 더 보기
+          </button>
+        )}
+        {(start ? all.slice(start) : all).map((m) => (
+          <Message key={m.id} m={m} profile={byId.get(m.author)} acts={acts} />
         ))}
       </div>
       {room.permissions.length > 0 && (
@@ -85,7 +188,6 @@ function Elapsed({ m }: { m: ChatMessage }) {
   if (!m.streaming && ms < 1000) return null;
   return (
     <span className="time" title={m.streaming ? '답하는 중' : '답하는 데 걸린 시간'}>
-      {m.streaming ? '⏱ ' : ''}
       {durationText(ms)}
     </span>
   );
@@ -102,7 +204,7 @@ function PlanView({ plan, live }: { plan: PlanEntry[]; live: boolean }) {
   return (
     <div className="plan">
       <button className="tools-sum" onClick={() => setOpen(!shown)}>
-        <span className="chev">{shown ? '▾' : '▸'}</span> 할 일 {done}/{plan.length}
+        <Chevron open={shown} /> 할 일 {done}/{plan.length}
         {!shown && now && <span className="hint"> · {now.content.length > 60 ? now.content.slice(0, 60) + '…' : now.content}</span>}
       </button>
       {shown && (
@@ -137,8 +239,8 @@ function LongHint({ onSummarize }: { onSummarize: () => void }) {
       <button className="btn small" onClick={onSummarize}>
         요약해서 새 대화로
       </button>
-      <button className="icon-btn" title="닫기" onClick={() => setHidden(sid)}>
-        ✕
+      <button className="icon-btn" title="닫기" aria-label="닫기" onClick={() => setHidden(sid)}>
+        <Icon name="close" />
       </button>
     </div>
   );
@@ -226,51 +328,135 @@ function FindBar({ listRef, onClose }: { listRef: React.RefObject<HTMLDivElement
       <button className="icon-btn" title="다음 (Enter)" onClick={() => step(1)}>
         ↓
       </button>
-      <button className="icon-btn" title="닫기 (Esc)" onClick={onClose}>
-        ✕
+      <button className="icon-btn" title="닫기 (Esc)" aria-label="닫기" onClick={onClose}>
+        <Icon name="close" />
       </button>
     </div>
   );
 }
 
 function EmptyHint() {
-  const { state } = useApp();
+  const { state, openConnect } = useApp();
   const room = state.room!;
   const profiles = state.config?.profiles ?? [];
   const leader = leaderOf(profiles, room.settings);
   const names = profiles.filter((p) => p.enabled).map((p) => '@' + p.id);
+  if (!names.length)
+    return (
+      <div className="empty-chat">
+        <Mascot pose="hello" size={120} />
+        <b>함께할 AI를 먼저 연결해 주세요</b>
+        <p>Claude, GPT, Gemini, Grok이나 내 컴퓨터의 AI를 쓸 수 있어요.</p>
+        <button className="btn primary" onClick={openConnect}>
+          AI 연결하기
+        </button>
+      </div>
+    );
   return (
     <div className="empty-chat">
-      <Mascot pose="hello" size={132} />
-      {room.settings.mode === 'chat' && (
-        <>
-          <b>그룹 채팅</b>: 멘션 없이 쓰면 {names.join(', ')} 모두가 차례로 답해요.
-          <br />
-        </>
-      )}
-      {room.settings.mode === 'lead' && (
-        <>
-          <b>리더 + 자문</b>: 메시지는 리더(@{leader})에게 가요. 리더가 다른 에이전트를 @로 부르면 의견을 받아 와요.
-          <br />
-        </>
-      )}
+      <Mascot pose="hello" size={120} />
+      <b>무엇을 함께 만들까요?</b>
+      {room.settings.mode === 'chat' && names.length === 1 && <p>하고 싶은 일을 적으면 {names[0]}에게 가요. AI를 더 연결하면 함께 답해요.</p>}
+      {room.settings.mode === 'chat' && names.length > 1 && <p>그냥 쓰면 {names.join(', ')} 순서로 모두 답해요. @이름을 붙이면 그 에이전트만 답해요.</p>}
+      {room.settings.mode === 'lead' && <p>메시지는 리더 @{leader}에게 가요. 리더가 필요할 때 다른 에이전트에게 의견을 물어요.</p>}
       {room.settings.mode === 'parallel' && (
-        <>
-          <b>병렬 개발</b>: <code>/task @이름 할 일</code> 로 작업을 나누면 각자 별도 브랜치에서 작업해요. <code>/task @이름 @이름 할 일</code> 은 같은 일을 각자 따로 해서 결과를 비교해요.
+        <p>
+          <code>/task @{names[0]?.slice(1) ?? '이름'} 할 일</code>이라고 쓰면 별도 브랜치에서 작업해요. 이름을 여럿 쓰면 같은 일을 각자 해서 비교할 수 있어요.
           {!room.isGitRepo && (
             <>
               <br />이 폴더는 아직 git 저장소가 아니라서 병렬 작업은 못 해요.
             </>
           )}
-          <br />
-        </>
+        </p>
       )}
-      @이름으로 특정 에이전트를 부를 수 있고, @all 은 전원이에요.
     </div>
   );
 }
 
-const Message = memo(function Message({ m, profile }: { m: ChatMessage; profile?: AgentProfile }) {
+const useReplyDraft = () => useDraft<ReplyTo | null>(`chat:${useApp().state.sessions?.activeId ?? ''}:reply`, null);
+
+/** React and reply, next to the message's small print. */
+function MessageTools({ m, acts }: { m: ChatMessage; acts: MessageActs }) {
+  return (
+    <span className="acts">
+      <PopButton button={<Icon name="smile" size={15} />} title="이모지로 반응하기" className="msg-act" popClass="emoji-pop" side="top">
+        {(close) =>
+          QUICK_EMOJI.map((e) => (
+            <button
+              key={e}
+              type="button"
+              className={m.reactions?.some((r) => r.emoji === e && r.by.includes('user')) ? 'on' : ''}
+              onClick={() => {
+                close();
+                acts.react(m.id, e);
+              }}
+            >
+              {e}
+            </button>
+          ))
+        }
+      </PopButton>
+      {!m.reacted && (
+        <button type="button" className="msg-act" title="이 메시지에 답장하기" aria-label="이 메시지에 답장하기" onClick={() => acts.reply(m)}>
+          <Icon name="reply" size={15} />
+        </button>
+      )}
+    </span>
+  );
+}
+
+/** The emoji on a message, with who put them there; a click adds the user's own or takes it back. */
+function Reactions({ m, acts }: { m: ChatMessage; acts: MessageActs }) {
+  if (!m.reactions?.length) return null;
+  return (
+    <div className="reacts">
+      {m.reactions.map((r) => {
+        const mine = r.by.includes('user');
+        const who = r.by.map(acts.name).join(', ');
+        return (
+          <button key={r.emoji} type="button" className={mine ? 'on' : ''} title={`${who} · 누르면 ${mine ? '내 리액션을 지워요' : '나도 반응해요'}`} aria-label={`${r.emoji} ${who}`} aria-pressed={mine} onClick={() => acts.react(m.id, r.emoji)}>
+            <span className="emoji">{r.emoji}</span>
+            <span>{r.by.length === 1 ? who : r.by.length}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The message this one answers; a click goes there. */
+function Quote({ r, acts }: { r: ReplyTo; acts: MessageActs }) {
+  return (
+    <button type="button" className="quote" title="답장한 메시지로 가요" onClick={() => acts.goTo(r.id)}>
+      <Icon name="reply" size={13} />
+      <b>{acts.name(r.author)}</b>
+      <span>{r.text.replace(/\s+/g, ' ')}</span>
+    </button>
+  );
+}
+
+const MD_PLUGINS = [remarkGfm];
+const MD_COMPONENTS: Components = { a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer noopener">{children}</a> };
+
+/** Paths on this computer too, which agents link files with (see linkedFile); the rest is what react-markdown lets through. */
+const mdUrl = (u: string) => (isFileLink(u) ? u : defaultUrlTransform(u));
+
+/** Part of an answer, read again only when its own text changes: a long answer read whole with every bit of text took a processor core and more. */
+const MdPart = memo(function MdPart({ text, next }: { text: string; next: boolean }) {
+  return (
+    <>
+      {next && '\n'}
+      {/* An answer the reader of Markdown can't take is shown as it was written. */}
+      <Boundary of={text} instead={<div className="md-plain">{text}</div>}>
+        <Markdown remarkPlugins={MD_PLUGINS} components={MD_COMPONENTS} urlTransform={mdUrl}>
+          {text}
+        </Markdown>
+      </Boundary>
+    </>
+  );
+});
+
+const Message = memo(function Message({ m, profile, acts }: { m: ChatMessage; profile?: AgentProfile; acts: MessageActs }) {
   if (m.kind === 'system') {
     return (
       <div className={`sys ${m.share ? 'share' : ''}`} data-mid={m.id}>
@@ -279,26 +465,48 @@ const Message = memo(function Message({ m, profile }: { m: ChatMessage; profile?
       </div>
     );
   }
-  const isUser = m.author === 'user';
-  const name = isUser ? '나' : (profile?.name ?? m.author);
-  const color = isUser ? '#3a4257' : (profile?.color ?? '#888');
+  if (m.author === 'user') {
+    return (
+      <div className={`msg user${m.kind === 'error' ? ' error' : ''}`} data-mid={m.id}>
+        <div className="body">
+          {m.reply && <Quote r={m.reply} acts={acts} />}
+          {!!m.attachments?.length && <Thumbs list={m.attachments} />}
+          {m.text && <div className="bubble">{m.text}</div>}
+          <Reactions m={m} acts={acts} />
+          <div className="under">
+            <MessageTools m={m} acts={acts} />
+            <UserRestore m={m} />
+            <span className="time">{timeText(m.ts)}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  const name = profile?.name ?? m.author;
+  const color = profile?.color ?? '#888';
   return (
-    <div className={`msg ${isUser ? 'user' : ''} ${m.kind === 'error' ? 'error' : ''}`} data-mid={m.id}>
-      <Avatar name={name} color={color} size={32} />
+    <div className={`msg${m.kind === 'error' ? ' error' : ''}`} data-mid={m.id}>
+      <Avatar name={name} color={color} icon={agentIcon(profile)} size={24} />
       <div className="body">
         <div className="head">
-          <span className="who" style={{ color: isUser ? undefined : color }}>
-            {name}
-          </span>
+          <span className="who">{name}</span>
           {m.taskId && <span className="task-tag">작업 #{m.taskId}</span>}
           {m.review && <span className="task-tag review" title={`@${m.review.authorId}의 변경을 자동으로 리뷰했어요`}>리뷰 · @{m.review.authorId}{m.review.taskId ? ` #${m.review.taskId}` : ''}</span>}
           {m.askedBy && <span className="task-tag ask" title={m.question}>@{m.askedBy}의 질문에 답</span>}
           <span className="time">{timeText(m.ts)}</span>
-          {!isUser && (m.streaming || m.doneTs) && <Elapsed m={m} />}
-          {!isUser && m.usage && usageText(m.usage) && <span className="time usage">{usageText(m.usage)}</span>}
-          {isUser && <UserRestore m={m} />}
+          {/* How long it took and what it used: with the pointer or focus on the message. */}
+          {m.streaming ? (
+            <Elapsed m={m} />
+          ) : (
+            <span className="more">
+              {m.doneTs && <Elapsed m={m} />}
+              {m.usage && usageText(m.usage) && <span className="time">{usageText(m.usage)}</span>}
+            </span>
+          )}
+          {!m.streaming && <MessageTools m={m} acts={acts} />}
         </div>
-        {m.askedBy && m.question && <div className="asked">❓ {m.question.length > 300 ? m.question.slice(0, 300) + '…' : m.question}</div>}
+        {m.reply && <Quote r={m.reply} acts={acts} />}
+        {m.askedBy && m.question && <div className="asked">{m.question.length > 300 ? m.question.slice(0, 300) + '…' : m.question}</div>}
         {m.thought && (
           <details className="thought">
             <summary>생각 과정</summary>
@@ -308,18 +516,16 @@ const Message = memo(function Message({ m, profile }: { m: ChatMessage; profile?
         {!!m.plan?.length && <PlanView plan={m.plan} live={!!m.streaming} />}
         {!!m.tools?.length && <ToolList m={m} />}
         {!!m.attachments?.length && <Thumbs list={m.attachments} />}
+        {m.reacted && <div className="reacted">{m.reacted.join(' ')} 로 반응했어요</div>}
         <div className="md">
-          {isUser ? (
-            <p style={{ whiteSpace: 'pre-wrap' }}>{m.text}</p>
-          ) : (
-            <Markdown remarkPlugins={[remarkGfm]} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer noopener">{children}</a> }}>
-              {m.text}
-            </Markdown>
-          )}
+          {mdParts(m.streaming ? shownSoFar(m.text) : m.text).map((part, i) => (
+            <MdPart key={i} text={part} next={i > 0} />
+          ))}
           {m.streaming && <span className="cursor" />}
         </div>
         {m.files && <FilesChip m={m} />}
         {m.proposal && <ProposalCard m={m} />}
+        <Reactions m={m} acts={acts} />
       </div>
     </div>
   );
@@ -399,17 +605,24 @@ function Thumbs({ list, onRemove }: { list: (Attachment & { pending?: boolean })
         <div key={a.id} className={`thumb ${a.pending ? 'pending' : ''}`} title={`${a.name} · ${Math.max(1, Math.round(a.size / 1024))}KB`}>
           {a.pending ? <span className="hint">올리는 중…</span> : <img src={attUrl(a.id)} alt={a.name} onClick={() => setBig(a)} />}
           {onRemove && !a.pending && (
-            <button className="x" title="첨부 빼기" onClick={() => onRemove(a.id)}>
-              ✕
+            <button className="x" title="첨부 빼기" aria-label="첨부 빼기" onClick={() => onRemove(a.id)}>
+              <Icon name="close" size={12} />
             </button>
           )}
         </div>
       ))}
-      {big && (
-        <div className="modal-back" onMouseDown={() => setBig(null)} onKeyDown={(e) => e.key === 'Escape' && setBig(null)} tabIndex={-1} ref={(el) => el?.focus()}>
-          <img className="lightbox" src={attUrl(big.id)} alt={big.name} />
-        </div>
-      )}
+      {big && <Lightbox a={big} onClose={() => setBig(null)} />}
+    </div>
+  );
+}
+
+function Lightbox({ a, onClose }: { a: Attachment; onClose: () => void }) {
+  const back = useRef<HTMLDivElement>(null);
+  useModalKeys(back, onClose);
+  useEffect(() => back.current?.focus(), []);
+  return (
+    <div ref={back} className="modal-back" onMouseDown={onClose} tabIndex={-1}>
+      <img className="lightbox" src={attUrl(a.id)} alt={a.name} />
     </div>
   );
 }
@@ -466,14 +679,14 @@ function ToolList({ m }: { m: ChatMessage }) {
   return (
     <div className="tools">
       <button className="tools-sum" onClick={() => setOpen((v) => !v)} title={open ? '도구 목록 접기' : '도구 목록 펼치기'}>
-        <span className="caret">{open ? '▾' : '▸'}</span>
-        도구 {tools.length}개
+        <Chevron open={open} />
         <span className="sub">
           {[...counts].map(([k, n]) => `${k} ${n}`).join(' · ')}
           {running ? ` · 실행 중 ${running}` : ''}
           {failed ? ` · 실패 ${failed}` : ''}
         </span>
-        {(added > 0 || removed > 0) && (
+        {/* With the turn's changed files known, their count is said once, on the line for them. */}
+        {!m.files && (added > 0 || removed > 0) && (
           <span className="lines">
             <span className="add">+{added}</span> <span className="del">−{removed}</span>
           </span>
@@ -504,19 +717,25 @@ function ToolRow({ msgId, t }: { msgId: string; t: ToolEvent }) {
   const root = state.room?.projectDir;
   const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState<ToolDetail | null | undefined>(undefined);
-  const toggle = async () => {
-    const next = !open;
-    setOpen(next);
-    // Ask again while the tool runs: its output grows.
-    if (next && t.hasDetail && (detail === undefined || t.status === 'in_progress' || t.status === 'pending')) {
-      const d = await act<ToolDetail | null>('tool.detail', { msgId, toolId: t.id });
+  // The state the tool was in when its detail was read. Its output grows while it runs: read again each time it is
+  // opened until then, and once more when it ends.
+  const readAt = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!open || !t.hasDetail || (readAt.current === t.status && t.status !== 'in_progress' && t.status !== 'pending')) return;
+    let live = true;
+    void act<ToolDetail | null>('tool.detail', { msgId, toolId: t.id }).then((d) => {
+      if (!live) return;
+      if (d !== undefined) readAt.current = t.status;
       setDetail(d ?? null);
-    }
-  };
+    });
+    return () => {
+      live = false;
+    };
+  }, [open, t.status, t.hasDetail]);
   const edits = t.edits ?? [];
   return (
     <div className={`tool-row ${t.status}`}>
-      <button className="tool-line" onClick={toggle} title={`${KIND_LABEL[t.kind ?? ''] ?? t.kind ?? '도구'} · ${STATUS_LABEL[t.status] ?? t.status}`}>
+      <button className="tool-line" aria-expanded={open} onClick={() => setOpen(!open)} title={`${KIND_LABEL[t.kind ?? ''] ?? t.kind ?? '도구'} · ${STATUS_LABEL[t.status] ?? t.status}`}>
         <i className="dot" />
         <span className="kind">{KIND_LABEL[t.kind ?? ''] ?? t.kind ?? '도구'}</span>
         <span className="t">{t.title}</span>
@@ -572,35 +791,95 @@ function ToolRow({ msgId, t }: { msgId: string; t: ToolEvent }) {
 function Permission({ p, profile }: { p: PermissionRequestInfo; profile?: AgentProfile }) {
   const { act } = useApp();
   const answer = (optionId: string | null) => act('perm.answer', { id: p.id, optionId });
+  // One main button: the yes that covers only this request.
+  const main = (p.options.find((o) => o.kind === 'allow_once') ?? p.options.find((o) => o.kind.startsWith('allow')))?.optionId;
+  // A command is folded: what it is for and what to look out for tell more than its text. Not a short one, which reads
+  // as fast, nor one to be careful with that nobody described.
+  const code = p.command;
+  const short = code !== undefined && code.length <= 80 && !code.trim().includes('\n');
+  const [open, setOpen] = useState(code === undefined || short || (!!p.careful && !p.said));
+  const lines = code?.trim().split('\n').length ?? 0;
+  // The plain yes and no in the app's words; where there is more than one of a kind, the agent's names tell them apart.
+  const only = (kind: string) => p.kind !== 'switch_mode' && p.options.filter((o) => o.kind === kind).length === 1;
+  const label = (o: PermissionRequestInfo['options'][number]) => (o.kind === 'allow_once' && only(o.kind) ? '이번만 허용' : o.kind === 'reject_once' && only(o.kind) ? '거절' : o.name);
   return (
-    <div className="perm">
+    <div className={`perm${p.careful ? ' careful' : ''}`}>
       <div className="title">
-        🔐 {profile?.name ?? p.agentId}
-        {p.taskId ? ` (작업 #${p.taskId})` : ''}이(가) 허락을 구해요: {KIND_LABEL[p.kind ?? ''] ?? p.kind ?? '도구'}
+        <Icon name={p.careful ? 'alert' : 'lock'} /> {subject(profile?.name ?? p.agentId)} {p.wants}
+        {p.taskId && <span className="hint">작업 #{p.taskId}</span>}
       </div>
-      <div>{p.title}</div>
-      {p.detail && <pre>{p.detail}</pre>}
+      <div className="about" title={p.said ? '에이전트가 적은 설명이에요. 실제 명령은 「명령 보기」에서 볼 수 있어요.' : undefined}>
+        {p.about ?? p.title}
+      </div>
+      {!!p.facts?.length && (
+        <div className="facts">
+          {p.facts.map((f) => (
+            <span key={f.text} className={f.level}>
+              {f.text}
+            </span>
+          ))}
+        </div>
+      )}
+      {code !== undefined && !(short && !p.detail) && (
+        <button type="button" className="more" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <Chevron open={open} /> 명령 보기{lines > 1 ? ` (${lines}줄)` : ''}
+        </button>
+      )}
+      {open && code !== undefined && <pre>{code}</pre>}
+      {open && p.detail && <pre>{p.detail}</pre>}
       <div className="opts">
         {p.options.map((o) => (
-          <button key={o.optionId} className={`btn small ${o.kind.startsWith('allow') ? 'primary' : ''}`} onClick={() => answer(o.optionId)}>
-            {o.name}
+          <button
+            key={o.optionId}
+            className={`btn small ${o.optionId === main ? 'primary' : ''}`}
+            title={o.hint ?? (o.kind === 'allow_always' ? '다시 묻지 않는 범위는 에이전트가 정해요' : undefined)}
+            onClick={() => answer(o.optionId)}
+          >
+            {label(o)}
           </button>
         ))}
-        <button className="btn small ghost" onClick={() => answer(null)}>
-          턴 취소
-        </button>
+        {/* An agent that offers no way to say no to this one request (none at all, or only "never again") still gets one. */}
+        {!p.options.some((o) => o.kind === 'reject_once') && (
+          <button className="btn small" onClick={() => answer(null)}>
+            거절
+          </button>
+        )}
       </div>
     </div>
   );
 }
 
+/** Who is answering, and how many wait their turn. */
+function BusyNote() {
+  const { state } = useApp();
+  const room = state.room!;
+  const nameOf = (id: string) => profileOf(state, id)?.name ?? id;
+  const text = room.asking ? `${nameOf(room.asking.from)} → ${nameOf(room.asking.to)}에게 묻는 중` : room.activeAgentId ? `${nameOf(room.activeAgentId)} 응답 중` : '준비 중';
+  return (
+    <span className="busy-note" role="status">
+      <MascotFace size={16} busy />
+      <span className="busy-text">
+        {text}
+        {room.queue.length > 0 && ` · 대기 ${room.queue.length}`}
+      </span>
+    </span>
+  );
+}
+
+type PendingAttachment = Attachment & { pending?: boolean };
+const NO_ATTS: PendingAttachment[] = [];
+
 function Composer({ profiles }: { profiles: AgentProfile[] }) {
   const { act, state, toast, confirm } = useApp();
-  const [text, setText] = useState('');
+  // Each conversation keeps its own unsent message.
+  const chat = state.sessions?.activeId ?? '';
+  const [text, setText] = useDraft(`chat:${chat}:text`, '');
+  const [atts, setAtts] = useDraft(`chat:${chat}:atts`, NO_ATTS);
+  const [reply, setReply] = useReplyDraft();
+  const [sending, sendOnce] = useOneAtATime();
   // Group chat with no agent allowed to edit: every answer is an opinion, which a request to change files doesn't expect.
   const rs = state.room?.settings;
   const noEditor = rs?.mode === 'chat' && profiles.length > 0 && !profiles.some((p) => p.enabled && rs.executorIds.includes(p.id));
-  const [atts, setAtts] = useState<(Attachment & { pending?: boolean })[]>([]);
   const [dragging, setDragging] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -627,9 +906,17 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
   const [pop, setPop] = useState<{ kind: '@' | '/'; query: string; index: number } | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => onUiCommand((c) => c === 'focus-composer' && ref.current?.focus()), []);
+  useEffect(() => setPop(null), [chat]);
+  // As tall as the text, however it got there: typed, sent, or another conversation's.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    if (text) el.style.height = Math.min(220, el.scrollHeight) + 'px';
+  }, [text, chat]);
 
   const commands = useMemo(() => {
-    const list: { id: string; name: string; color: string }[] = [
+    const list: { id: string; name: string; color: string; icon?: IconName }[] = [
       { id: 'task', name: '병렬 작업: /task @이름 할 일', color: '#f0b44c' },
       { id: 'summary', name: '대화를 요약해서 새 대화로 이어가기: /summary [@이름]', color: '#7fb4ff' },
       { id: 'export', name: '이 대화를 Markdown 파일로 내보내기', color: '#7fb4ff' },
@@ -645,8 +932,8 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
     if (!pop) return [];
     const q = pop.query.toLowerCase();
     if (pop.kind === '/') return commands.filter((c) => c.id.startsWith(q)).slice(0, 10);
-    const list = [...profiles.map((p) => ({ id: p.id, name: p.name, color: p.color })), { id: 'all', name: '전원', color: '#6f7891' }];
-    return list.filter((c) => c.id.startsWith(q) || c.name.toLowerCase().startsWith(q)).slice(0, 8);
+    const list = [...profiles.map((p) => ({ id: p.id, name: p.name, color: p.color, icon: agentIcon(p) })), { id: 'all', name: '전원', color: '#6f7891', icon: 'users' as const }];
+    return list.filter((c) => c.id.startsWith(q) || c.name.toLowerCase().startsWith(q) || (c.id === 'all' && '모두'.startsWith(q))).slice(0, 8);
   }, [pop, profiles, commands]);
 
   const updatePop = (value: string, caret: number) => {
@@ -656,7 +943,7 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
       setPop({ kind: '/', query: slash[1], index: 0 });
       return;
     }
-    const m = /(^|\s)@([\w-]*)$/.exec(before);
+    const m = /(^|\s)@([\w가-힣ㄱ-ㅎ-]*)$/.exec(before);
     setPop(m ? { kind: '@', query: m[2], index: 0 } : null);
   };
 
@@ -664,7 +951,7 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
     const el = ref.current;
     if (!el || !pop) return;
     const caret = el.selectionStart;
-    const before = pop.kind === '/' ? `/${id} ` : text.slice(0, caret).replace(/@([\w-]*)$/, `@${id} `);
+    const before = pop.kind === '/' ? `/${id} ` : text.slice(0, caret).replace(/@([\w가-힣ㄱ-ㅎ-]*)$/, `@${id} `);
     const next = before + text.slice(caret);
     setText(next);
     setPop(null);
@@ -701,6 +988,8 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
 
   const ready = atts.filter((a) => !a.pending);
   const uploading = atts.length > ready.length;
+  const canSend = (!!text.trim() || ready.length > 0) && !uploading && !summarizing && !sending;
+  const busy = !!state.room?.activeAgentId || !!state.room?.queue.length || !!state.room?.asking;
   const send = async () => {
     const t = text.trim();
     if ((!t && !ready.length) || uploading || summarizing) return;
@@ -717,31 +1006,35 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
       if (await summarize(sum[1])) setText('');
       return;
     }
-    setText('');
     setPop(null);
-    setAtts([]);
-    await act('room.post', { text: t, attachments: ready.map((a) => ({ id: a.id, name: a.name })) });
+    await sendOnce(async () => {
+      if ((await act('room.post', { text: t, attachments: ready.map((a) => ({ id: a.id, name: a.name })), replyTo: reply?.id })) === undefined) return;
+      // Sent: only now it leaves the box, and only what was sent, since typing may have gone on.
+      setText((now) => (now.startsWith(text) ? now.slice(text.length).trimStart() : now));
+      setAtts((now) => now.filter((a) => !ready.some((r) => r.id === a.id)));
+      setReply((now) => (now?.id === reply?.id ? null : now));
+    });
   };
 
   return (
     <div className="composer">
       {summarizing ? (
         <div className="long-hint">
-          <span>대화를 요약하는 중이에요. 끝나면 새 대화가 열려요. 취소하려면 ■ 중단이나 Esc를 눌러 주세요.</span>
+          <span>대화를 요약하는 중이에요. 끝나면 새 대화가 열려요. 취소하려면 「중단」이나 Esc를 눌러 주세요.</span>
         </div>
       ) : (
         <LongHint onSummarize={() => void summarize()} />
       )}
       {noEditor && (
         <div className="long-hint">
-          <span>그룹 채팅에 「실행」으로 정한 에이전트가 없어서, 아무도 파일을 고치지 않고 의견만 내요. 왼쪽 에이전트 목록에서 고칠 에이전트의 「실행」을 체크해 주세요.</span>
+          <span>지금은 모두 의견만 내요. 파일을 고치게 하려면 왼쪽 에이전트 이름 옆의 「의견만」을 눌러 「수정 가능」으로 바꿔 주세요.</span>
         </div>
       )}
       {pop && candidates.length > 0 && (
         <div className="mention-pop">
           {candidates.map((c, i) => (
             <div key={c.id} className={i === pop.index ? 'on' : ''} onMouseDown={(e) => (e.preventDefault(), insert(c.id))}>
-              {pop.kind === '@' ? <Avatar name={c.name} color={c.color} size={20} /> : <span style={{ color: c.color }}>⌘</span>}
+              {pop.kind === '@' ? <Avatar name={c.name} color={c.color} icon={c.icon} size={20} /> : <Icon name="terminal" size={14} />}
               {pop.kind}
               {c.id} <span className="hint">{c.name}</span>
             </div>
@@ -763,13 +1056,23 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
           void attach([...e.dataTransfer.files]);
         }}
       >
+        {reply && (
+          <div className="replying">
+            <Icon name="reply" size={14} />
+            <b>{reply.author === 'user' ? '내 메시지에' : `${state.config?.profiles.find((p) => p.id === reply.author)?.name ?? reply.author}에게`} 답장</b>
+            <span>{reply.text.replace(/\s+/g, ' ')}</span>
+            <button type="button" className="icon-btn" title="답장 취소 (Esc)" aria-label="답장 취소" onClick={() => (setReply(null), ref.current?.focus())}>
+              <Icon name="close" size={14} />
+            </button>
+          </div>
+        )}
         {atts.length > 0 && <Thumbs list={atts} onRemove={removeAtt} />}
         <textarea
           ref={ref}
           className="composer-input"
           value={text}
           rows={2}
-          placeholder="메시지를 입력하세요. @이름으로 부르고, /로 명령을 골라요."
+          placeholder="할 일이나 질문을 적어 주세요. @로 에이전트, /로 명령을 골라요."
           onPaste={(e) => {
             const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
             if (!files.length) return;
@@ -779,8 +1082,6 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
           onChange={(e) => {
             setText(e.target.value);
             updatePop(e.target.value, e.target.selectionStart);
-            e.target.style.height = 'auto';
-            e.target.style.height = Math.min(220, e.target.scrollHeight) + 'px';
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return; // Korean IME: don't send mid-composition
@@ -802,6 +1103,12 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
                 return;
               }
             }
+            // Takes the reply back first; the next Esc stops the agents as always.
+            if (e.key === 'Escape' && reply) {
+              e.preventDefault();
+              setReply(null);
+              return;
+            }
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               void send();
@@ -809,8 +1116,8 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
           }}
         />
         <div className="composer-foot">
-          <button className="icon-btn" title="이미지 첨부 (붙여넣기·끌어 놓기도 돼요)" onClick={() => fileRef.current?.click()}>
-            📎
+          <button className="icon-btn" title="이미지 첨부 (붙여넣기·끌어 놓기도 돼요)" aria-label="이미지 첨부" onClick={() => fileRef.current?.click()}>
+            <Icon name="clip" />
           </button>
           <input
             ref={fileRef}
@@ -823,11 +1130,21 @@ function Composer({ profiles }: { profiles: AgentProfile[] }) {
               e.target.value = '';
             }}
           />
-          <span className="composer-keys">Enter 보내기 · Shift+Enter 줄바꿈 · /task 병렬 작업 · Ctrl+/ 단축키</span>
+          <ModeControl profiles={profiles} />
+          <ApprovalControl />
           <div className="spacer" />
-          <button className="btn primary small" disabled={(!text.trim() && !ready.length) || uploading || summarizing} onClick={send}>
-            보내기
-          </button>
+          {busy && <BusyNote />}
+          {busy && (
+            <button className="btn danger" onClick={() => act('room.stop')} title="진행 중인 답과 대기열을 모두 멈춰요 (Esc)">
+              <Icon name="stop" size={14} />
+              중단
+            </button>
+          )}
+          {(!busy || canSend) && (
+            <button className="btn primary" disabled={!canSend} onClick={send} title="보내기 (Enter) · 줄바꿈은 Shift+Enter">
+              {busy ? '이어서 보내기' : '보내기'}
+            </button>
+          )}
         </div>
       </div>
     </div>

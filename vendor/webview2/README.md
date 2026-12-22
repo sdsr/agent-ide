@@ -1,6 +1,6 @@
 # WebView2 SDK (vendored)
 
-The app's own window (`installer/Window.cs` → `window\AgentIDE.Window.exe`) uses these files from the NuGet package
+The app's own window (`installer/Window.cs` → `window\Ai-De.Window.exe`) uses these files from the NuGet package
 [Microsoft.Web.WebView2 1.0.4402.50](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4402.50)
 (package sha256 `ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b`):
 

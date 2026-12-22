@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { UiState } from './store';
 
-const PREF_KEY = 'agentide.notify';
+const PREF_KEY = 'ai-de.notify';
 
 export type NotifyPref = 'on' | 'off';
 
@@ -71,17 +71,17 @@ export function useNotifications(state: UiState) {
     const name = (id: string) => state.config?.profiles.find((p) => p.id === id)?.name ?? id;
 
     for (const p of room.permissions) {
-      if (!was.perms.has(p.id)) show(`승인이 필요해요 · ${name(p.agentId)}`, p.title, 'agentide-perm');
+      if (!was.perms.has(p.id)) show(`승인이 필요해요 · ${name(p.agentId)}`, p.about ?? p.title, 'ai-de-perm');
     }
     for (const t of room.tasks) {
       const before = was.tasks.get(t.id);
       if (before === t.status) continue;
-      if (t.status === 'done') show(`작업 #${t.id} 끝났어요 · ${name(t.agentId)}`, t.description, 'agentide-task');
-      if (t.status === 'failed') show(`작업 #${t.id} 실패했어요 · ${name(t.agentId)}`, t.error ?? t.description, 'agentide-task');
+      if (t.status === 'done') show(`작업 #${t.id} 끝났어요 · ${name(t.agentId)}`, t.description, 'ai-de-task');
+      if (t.status === 'failed') show(`작업 #${t.id} 실패했어요 · ${name(t.agentId)}`, t.error ?? t.description, 'ai-de-task');
     }
     if (was.busy && !busy) {
       const last = [...room.messages].reverse().find((m) => m.author !== 'user' && m.author !== 'system');
-      show(last ? `${name(last.author)} 답이 끝났어요` : '에이전트 답이 끝났어요', last?.text.replace(/\s+/g, ' ').trim() ?? '', 'agentide-done');
+      show(last ? `${name(last.author)} 답이 끝났어요` : '에이전트 답이 끝났어요', (last?.text || last?.reacted?.join(' ') || '').replace(/\s+/g, ' ').trim(), 'ai-de-done');
     }
   }, [room?.activeAgentId, room?.queue.length, room?.asking, room?.permissions, room?.tasks, room?.projectDir]);
 

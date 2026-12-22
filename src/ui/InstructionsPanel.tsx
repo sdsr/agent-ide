@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { useApp } from './util';
+import { useEffect, useRef, useState } from 'react';
+import { useUnsaved } from './unsaved';
+import { LoadFailed, useApp, useModalKeys } from './util';
 
 interface InstructionsData {
   global: string;
@@ -19,16 +20,20 @@ export function InstructionsPanel({ onClose }: { onClose: () => void }) {
   const [project, setProject] = useState('');
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    act<InstructionsData>('instructions.get').then((d) => {
-      if (!d) return;
+  const [failed, setFailed] = useState(false);
+  const load = () => {
+    setFailed(false);
+    void act<InstructionsData>('instructions.get').then((d) => {
+      if (!d) return setFailed(true);
       setData(d);
       setGlobal(d.global);
       setProject(d.project);
     });
-  }, []);
+  };
+  useEffect(load, []);
 
   const dirty = !!data && (global !== data.global || project !== data.project);
+  useUnsaved('지침', dirty);
 
   const save = async () => {
     if (!data) return;
@@ -46,8 +51,10 @@ export function InstructionsPanel({ onClose }: { onClose: () => void }) {
 
   const profiles = state.config?.profiles ?? [];
 
+  const back = useRef<HTMLDivElement>(null);
+  useModalKeys(back);
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && !dirty && onClose()}>
+    <div ref={back} className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && !dirty && onClose()}>
       <div className="modal wide">
         <h2>지침</h2>
         <div className="panel-tabs">
@@ -61,7 +68,9 @@ export function InstructionsPanel({ onClose }: { onClose: () => void }) {
             에이전트별·플러그인
           </button>
         </div>
-        {!data ? (
+        {failed ? (
+          <LoadFailed again={load} />
+        ) : !data ? (
           <div className="hint">불러오는 중…</div>
         ) : tab === 'global' ? (
           <>
@@ -72,7 +81,7 @@ export function InstructionsPanel({ onClose }: { onClose: () => void }) {
           data.projectFile ? (
             <>
               <p className="hint">
-                이 프로젝트의 모든 에이전트에게 전달돼요. 프로젝트 폴더의 <code>AGENTIDE.md</code>에 저장되니 git으로 팀과 같이 쓸 수 있어요.
+                이 프로젝트의 모든 에이전트에게 전달돼요. 프로젝트 폴더의 <code>AI-DE.md</code>에 저장되니 git으로 팀과 같이 쓸 수 있어요.
                 {!data.projectExists && ' (아직 파일이 없어요. 내용을 쓰고 저장하면 만들어져요.)'}
               </p>
               <textarea className="inp big-text" value={project} onChange={(e) => setProject(e.target.value)} placeholder={'예)\n- 테스트는 npm test 로 돌려\n- src/legacy 폴더는 건드리지 마'} />

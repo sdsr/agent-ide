@@ -1,5 +1,5 @@
 @echo off
-rem AgentIDE launcher: installs and builds when needed, then starts the local server hidden. The server opens an Edge app window.
+rem Ai-De launcher: installs and builds when needed, then starts the local server hidden. The server opens an Edge app window.
 cd /d "%~dp0"
 if not exist "node_modules" (
   echo Installing dependencies...

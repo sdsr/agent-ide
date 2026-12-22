@@ -1,4 +1,4 @@
-// Shared types for the AgentIDE core. No Electron imports here: core must run headless.
+// Shared types for the Ai-De core. No Electron imports here: core must run headless.
 
 export type Role = 'advisor' | 'leader' | 'worker';
 export type RoomMode = 'chat' | 'lead' | 'parallel';
@@ -12,7 +12,10 @@ export interface AgentProfile {
   color: string;
   enabled: boolean;
   driver: DriverKind;
-  /** ACP: executable. Special values: "$node" (Node runtime), "$claude-acp" (bundled Claude ACP adapter). %VAR% is expanded. */
+  /**
+   * ACP: executable. Special values: "$node" (Node runtime), and the agent programs the app knows (TOOL_COMMANDS):
+   * "$claude", "$codex", "$grok" and "$kimi" on this PC, or the app's own copy of one ("$claude-app"…). %VAR% is expanded.
+   */
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -80,12 +83,14 @@ export interface FileChange {
 }
 
 /**
- * A file a restore leaves as it is: one the restored .gitignore ignores (it may predate the turn, like .env), or one
- * under a folder that is a link (junction/symlink) and so leads out of the project.
+ * A file a restore leaves as it is: one the restored .gitignore ignores (it may predate the turn, like .env), one under a
+ * folder that is a link (junction/symlink) and so leads out of the project, one that was locked when it was to be saved, or
+ * one that is there now but was never saved (a new file over 20MB, or one ignored now), so putting the old one over it
+ * could not be undone; one that was not saved for a while, so the checkpoint can't tell whether it was there.
  */
 export interface KeptFile {
   path: string;
-  why: 'ignored' | 'link' | 'locked';
+  why: 'ignored' | 'link' | 'locked' | 'unsaved' | 'unknown';
 }
 
 /** Files an agent turn (or a restore) changed, between two checkpoints of the project. */
@@ -127,9 +132,25 @@ export interface PromptExtra {
 
 export type MessageKind = 'text' | 'system' | 'error';
 
+/** An emoji on a message, and who put it there ("user" or agent ids). */
+export interface Reaction {
+  emoji: string;
+  by: string[];
+}
+
+/** The message another one answers, with the start of its text: the message itself may be gone from the room by then. */
+export interface ReplyTo {
+  id: string;
+  n?: number;
+  author: string;
+  text: string;
+}
+
 export interface ChatMessage {
   id: string;
   ts: number;
+  /** Its number in the room: how agents name a message ("m12") to react or reply to it. */
+  n?: number;
   /** "user", "system" or an agent id. */
   author: string;
   kind: MessageKind;
@@ -159,6 +180,10 @@ export interface ChatMessage {
   usage?: UsageInfo;
   /** Agent message: when it finished (ts is when it started). */
   doneTs?: number;
+  reactions?: Reaction[];
+  reply?: ReplyTo;
+  /** Agent message without text: the emoji it reacted with instead of answering. */
+  reacted?: string[];
   /** Agent message: the tasks it proposed with /task lines, waiting for the user (RoomSettings.taskApproval). */
   proposal?: TaskProposal;
 }
@@ -174,6 +199,14 @@ export interface PermissionOption {
   optionId: string;
   name: string;
   kind: string;
+  /** What it covers, shown on hover. */
+  hint?: string;
+}
+
+/** Something the app found in a request: `careful` is asked every time, a `note` is only good to know. */
+export interface PermissionFact {
+  level: 'careful' | 'note';
+  text: string;
 }
 
 export interface PermissionRequestInfo {
@@ -183,6 +216,16 @@ export interface PermissionRequestInfo {
   title: string;
   kind?: string;
   detail?: string;
+  /** What the agent wants to do, after its name: "파일을 지우려고 해요". */
+  wants: string;
+  /** What it does in a few words, and whether those are the agent's own (`said`) or the app's reading. */
+  about?: string;
+  said?: boolean;
+  /** The command, when it is one: `detail` is then what the agent told next to it. */
+  command?: string;
+  facts?: PermissionFact[];
+  /** Asked every time, whatever was allowed before. */
+  careful?: boolean;
   options: PermissionOption[];
 }
 
@@ -195,6 +238,8 @@ export interface TaskInfo {
   status: TaskStatus;
   branch: string;
   worktree: string;
+  /** The project's own folder in there, when the project is a folder inside its repository ("packages/app"). */
+  sub?: string;
   baseCommit: string;
   createdAt: number;
   createdBy: string;
@@ -226,6 +271,8 @@ export interface TaskInfo {
   overlap?: { tasks: { id: string; files: string[] }[]; project: string[] };
   /** Commits on the project's branch that the task's branch doesn't have yet. */
   behind?: number;
+  /** A merge the app began in its folder could not be taken back (a program held a file): tried again before the folder is used. */
+  mergeLeft?: boolean;
   /** Things a person has to do before the task is merged (try it, check a screen); a merge waits for all of them. */
   todos?: TaskTodo[];
   /** Its pull request on GitHub, as gh last said. */
@@ -393,6 +440,14 @@ export interface PermissionAsk {
   title: string;
   kind?: string;
   detail?: string;
+  /** The files it is about, when the agent says so. */
+  paths?: string[];
+  /** What the agent sent, whole, to tell apart requests that look alike in `detail`; none when it told no more than a title and files. */
+  raw?: string;
+  /** The command it would run, whole, what the agent says it is for, and what else it tells (the folder it runs in …). */
+  command?: string;
+  about?: string;
+  beside?: string;
   options: PermissionOption[];
   /** MCP server the tool belongs to, when the agent says so. */
   mcpServer?: string;

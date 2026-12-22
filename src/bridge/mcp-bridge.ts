@@ -1,12 +1,12 @@
-// AgentIDE's own MCP server, run by each ACP agent over stdio. It lets the agent whose turn it is ask another agent in
-// the room a question mid-turn (ask_agent) and see who is there (list_agents). Calls go to the AgentIDE server over
+// Ai-De's own MCP server, run by each ACP agent over stdio. It lets the agent whose turn it is ask another agent in
+// the room a question mid-turn (ask_agent) and see who is there (list_agents). Calls go to the Ai-De server over
 // HTTP on 127.0.0.1 with a per-run token; the server does the work.
 import http from 'node:http';
 import { createInterface } from 'node:readline';
 
-const URL_BASE = process.env.AGENTIDE_BRIDGE_URL ?? '';
-const TOKEN = process.env.AGENTIDE_BRIDGE_TOKEN ?? '';
-const AGENT = process.env.AGENTIDE_AGENT ?? '';
+const URL_BASE = process.env.AI_DE_BRIDGE_URL ?? '';
+const TOKEN = process.env.AI_DE_BRIDGE_TOKEN ?? '';
+const AGENT = process.env.AI_DE_AGENT ?? '';
 
 const TOOLS = [
   {
@@ -45,7 +45,7 @@ function post(tool: string, args: unknown, id: unknown): Promise<{ ok: boolean; 
     const body = JSON.stringify({ agent: AGENT, args });
     const req = http.request(
       `${URL_BASE}/bridge/${tool}`,
-      { method: 'POST', agent: false, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'x-agentide-bridge': TOKEN } },
+      { method: 'POST', agent: false, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'x-ai-de-bridge': TOKEN } },
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (d: Buffer) => chunks.push(d));
@@ -77,7 +77,7 @@ async function handle(m: any): Promise<void> {
       return reply({
         protocolVersion: typeof m.params?.protocolVersion === 'string' ? m.params.protocolVersion : '2025-06-18',
         capabilities: { tools: {} },
-        serverInfo: { name: 'agentide', version: '1.0.0' },
+        serverInfo: { name: 'ai-de', version: '1.0.0' },
       });
     case 'ping':
       return reply({});

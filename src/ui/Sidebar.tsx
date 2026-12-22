@@ -1,14 +1,27 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentProfile, UsageInfo } from '../core/types';
-import { Avatar, bumpFs, exportConversation, focusMessage, money, ROLE_LABEL, roleOf, timeText, tokens, usageText, useApp, useFsVersion } from './util';
+import { editorGuard } from './FileEditor';
+import { Chevron, Icon } from './icons';
+import { MenuButton } from './Menu';
+import { agentIcon, Avatar, bumpFs, exportConversation, focusMessage, money, ROLE_LABEL, roleOf, timeText, tokens, usageText, useApp, useFsVersion } from './util';
+
+/** Whether the file tree is unfolded: folded the first time, then as the user left it. */
+const FILES_KEY = 'ai-de.files';
 
 export function Sidebar({ selectedFile }: { selectedFile: string | null }) {
-  const { state, act, openAgent, openFile, promptText } = useApp();
+  const { state, act, openAgent, openConnect, openFile, promptText } = useApp();
   const profiles = state.config?.profiles ?? [];
   const room = state.room;
   const [treeKey, setTreeKey] = useState(0);
   // Switched-off agents are folded under one line, so the list shows the agents that take part.
   const [showOff, setShowOff] = useState(false);
+  // One agent at a time shows its model, use and settings.
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [filesOpen, setFilesOpen] = useState(() => localStorage.getItem(FILES_KEY) === '1');
+  const toggleFiles = () => {
+    localStorage.setItem(FILES_KEY, filesOpen ? '0' : '1');
+    setFilesOpen(!filesOpen);
+  };
   const offCount = profiles.filter((p) => !p.enabled).length;
 
   const create = async (dir: boolean) => {
@@ -49,70 +62,106 @@ export function Sidebar({ selectedFile }: { selectedFile: string | null }) {
       <div className="side-section">
         <div className="side-title">
           에이전트
-          <button className="icon-btn" title="에이전트 추가" onClick={() => openAgent('new')}>
-            ＋
+          <button className="icon-btn" title="AI 연결" aria-label="AI 연결" onClick={openConnect}>
+            <Icon name="plus" />
           </button>
         </div>
         <div className="agent-list">
+          {state.config && !profiles.some((p) => p.enabled) && (
+            <button className="btn small primary side-connect" onClick={openConnect}>
+              AI 연결하기
+            </button>
+          )}
           {[...profiles.filter((p) => p.enabled), ...(showOff ? profiles.filter((p) => !p.enabled) : [])].map((p) => {
             const role = room ? roleOf(profiles, room.settings, p.id) : undefined;
             const busy = room?.activeAgentId === p.id;
             const queued = room?.queue.includes(p.id);
+            const open = openId === p.id;
+            const inChat = room?.settings.mode === 'chat';
             return (
-              <div key={p.id} className={`agent ${p.enabled ? '' : 'off'}`} onClick={() => openAgent(p.id)} title={p.note ?? ''}>
-                <Avatar name={p.name} color={p.color} />
-                <div className="meta">
-                  <div className="name">
-                    {p.name}
-                    {p.enabled && role && <span className={`badge ${role}`}>{ROLE_LABEL[role]}</span>}
-                    {busy && <span className="badge busy">응답 중</span>}
-                    {!busy && queued && <span className="badge queued">대기</span>}
-                  </div>
-                  <div className="sub">
-                    @{p.id} · {p.driver === 'acp' ? 'CLI' : 'API'}
-                    {!(modelLists[p.id]?.length && p.enabled) && p.model ? ` · ${p.model}` : ''}
-                  </div>
-                  {p.enabled && !!modelLists[p.id]?.length && <ModelPick p={p} models={modelLists[p.id]} busy={busy} />}
-                  {p.enabled && usage.get(p.id) && <ContextMeter u={usage.get(p.id)!} />}
+              <div key={p.id} className={`agent${p.enabled ? '' : ' off'}${open ? ' open' : ''}`}>
+                <div className="agent-row">
+                  <button type="button" className="agent-name" aria-expanded={open} title={p.note || '모델과 설정 보기'} onClick={() => setOpenId(open ? null : p.id)}>
+                    <span className="who">
+                      <Avatar name={p.name} color={p.color} icon={agentIcon(p)} size={22} />
+                      {(busy || queued) && <span className={`live${busy ? '' : ' wait'}`} role="img" aria-label={busy ? '응답 중' : '차례 기다리는 중'} title={busy ? '응답 중' : '차례 기다리는 중'} />}
+                    </span>
+                    <span className="n">{p.name}</span>
+                    <Chevron open={open} size={10} />
+                  </button>
+                  {p.enabled &&
+                    role &&
+                    (inChat ? (
+                      <button
+                        type="button"
+                        className={`role${role === 'leader' ? ' on' : ''}`}
+                        aria-pressed={role === 'leader'}
+                        title={role === 'leader' ? '파일을 고치고 명령을 실행할 수 있어요. 누르면 의견만 내요.' : '의견만 내요. 누르면 파일을 고치고 명령을 실행할 수 있어요.'}
+                        onClick={() => toggleExecutor(p.id)}
+                      >
+                        {role === 'leader' ? '수정 가능' : '의견만'}
+                      </button>
+                    ) : (
+                      <span className={`role still${role === 'leader' ? ' on' : ''}`} title={role === 'leader' ? '파일을 고치는 에이전트예요' : '리더에게 의견을 내요'}>
+                        {ROLE_LABEL[role]}
+                      </span>
+                    ))}
+                  <button type="button" className={`toggle ${p.enabled ? 'on' : ''}`} role="switch" aria-checked={p.enabled} aria-label={`${p.name} ${p.enabled ? '끄기' : '켜기'}`} title={p.enabled ? '끄기' : '켜기'} onClick={() => toggleEnabled(p)} />
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
-                  <button className={`toggle ${p.enabled ? 'on' : ''}`} title={p.enabled ? '끄기' : '켜기'} onClick={() => toggleEnabled(p)} />
-                  {room?.settings.mode === 'chat' && p.enabled && (
-                    <label className="check" style={{ fontSize: 11 }} title="그룹 채팅에서 파일 수정·명령 실행을 허용">
-                      <input type="checkbox" checked={room.settings.executorIds.includes(p.id)} onChange={() => toggleExecutor(p.id)} />
-                      실행
-                    </label>
-                  )}
-                </div>
+                {open && (
+                  <div className="agent-more">
+                    {p.enabled && !!modelLists[p.id]?.length && <ModelPick p={p} models={modelLists[p.id]} busy={busy} />}
+                    {p.enabled && usage.get(p.id) && <ContextMeter u={usage.get(p.id)!} />}
+                    <div className="row">
+                      <span className="hint sub">
+                        @{p.id} · {p.driver === 'acp' ? 'CLI' : 'API'}
+                        {!(modelLists[p.id]?.length && p.enabled) && p.model ? ` · ${p.model}` : ''}
+                      </span>
+                      <button className="btn small" onClick={() => openAgent(p.id)}>
+                        설정
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}
           {offCount > 0 && (
-            <button className="agent-off-toggle" onClick={() => setShowOff((x) => !x)} title="꺼 둔 에이전트예요. 펼쳐서 켜거나 설정할 수 있어요.">
-              {showOff ? '꺼진 에이전트 접기 ▴' : `꺼진 에이전트 ${offCount}개 ▾`}
+            <button className="fold-line" aria-expanded={showOff} onClick={() => setShowOff((x) => !x)} title="꺼 둔 에이전트예요. 펼쳐서 켜거나 설정할 수 있어요.">
+              <Chevron open={showOff} />
+              꺼진 에이전트 {offCount}개
             </button>
           )}
         </div>
       </div>
-      <div className="side-section files">
-        <div className="side-title">
-          파일
-          {room && (
-            <span style={{ display: 'flex', gap: 2 }}>
-              <button className="icon-btn" title="새 파일" onClick={() => create(false)}>
-                ＋
-              </button>
-              <button className="icon-btn" title="새 폴더" onClick={() => create(true)}>
-                ⊞
-              </button>
-              <button className="icon-btn" title="새로고침" onClick={() => setTreeKey((k) => k + 1)}>
-                ↻
-              </button>
-            </span>
+      {room && (
+        <div className={`side-section files${filesOpen ? ' open' : ''}`}>
+          <div className="side-title">
+            <button type="button" className="side-fold" aria-expanded={filesOpen} onClick={toggleFiles}>
+              <Chevron open={filesOpen} />
+              파일
+            </button>
+            {filesOpen && (
+              <span className="side-acts">
+                <button className="icon-btn" title="새 파일" aria-label="새 파일" onClick={() => create(false)}>
+                  <Icon name="filePlus" />
+                </button>
+                <button className="icon-btn" title="새 폴더" aria-label="새 폴더" onClick={() => create(true)}>
+                  <Icon name="folderPlus" />
+                </button>
+                <button className="icon-btn" title="새로고침" aria-label="새로고침" onClick={() => setTreeKey((k) => k + 1)}>
+                  <Icon name="refresh" />
+                </button>
+              </span>
+            )}
+          </div>
+          {filesOpen && (
+            <div className="tree">
+              <TreeDir key={`${room.projectDir}-${treeKey}`} rel="" depth={0} open selected={selectedFile} />
+            </div>
           )}
         </div>
-        <div className="tree">{room ? <TreeDir key={`${room.projectDir}-${treeKey}`} rel="" depth={0} open selected={selectedFile} /> : <div className="hint" style={{ padding: '0 8px' }}>프로젝트를 열면 보여요.</div>}</div>
-      </div>
+      )}
     </aside>
   );
 }
@@ -124,7 +173,7 @@ interface Entry {
 }
 
 function TreeDir({ rel, depth, open: initialOpen, selected }: { rel: string; depth: number; open?: boolean; selected: string | null }) {
-  const { act, openFile, confirm, promptText } = useApp();
+  const { act, openFile, confirm, promptText, toast } = useApp();
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const fsVersion = useFsVersion();
@@ -133,19 +182,23 @@ function TreeDir({ rel, depth, open: initialOpen, selected }: { rel: string; dep
     if (initialOpen) act<Entry[]>('fs.list', { rel }).then((r) => setEntries(r ?? []));
   }, [rel, fsVersion]);
 
+  /** The file open in the editor is this entry, or in this folder. */
+  const opened = (e: Entry) => !!selected && (selected === e.rel || (e.dir && selected.startsWith(e.rel + '/')));
   const rename = async (e: Entry) => {
+    // The editor would go on under the old name, and its save would make the old file again.
+    if (opened(e) && editorGuard.dirty) return toast(`${selected}에 저장하지 않은 편집이 있어요. 저장하거나 되돌린 뒤에 이름을 바꿔 주세요.`);
     const to = await promptText({ title: '이름 바꾸기 / 옮기기', body: '프로젝트 폴더 기준 경로예요.', value: e.rel, ok: '바꾸기' });
     if (!to || to === e.rel) return;
     const r = await act<{ rel: string }>('fs.rename', { from: e.rel, to });
     if (r) {
       bumpFs();
-      if (selected === e.rel) openFile(r.rel);
+      if (opened(e)) openFile(r.rel + selected!.slice(e.rel.length));
     }
   };
   const remove = async (e: Entry) => {
     const ok = await confirm({
       title: e.dir ? '폴더 삭제' : '파일 삭제',
-      body: `${e.rel}${e.dir ? ' 폴더와 안의 파일 전부를' : '을(를)'} 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있어요.`,
+      body: `${e.rel}${e.dir ? ' 폴더와 안의 파일 전부를' : '을(를)'} 휴지통으로 옮길까요? 휴지통에서 되살릴 수 있어요.${opened(e) && editorGuard.dirty ? `\n\n${selected}의 저장하지 않은 편집은 사라져요.` : ''}`,
       ok: '휴지통으로',
       danger: true,
     });
@@ -153,7 +206,11 @@ function TreeDir({ rel, depth, open: initialOpen, selected }: { rel: string; dep
     const r = await act('fs.delete', { rel: e.rel });
     if (r !== undefined) {
       bumpFs();
-      if (selected && (selected === e.rel || selected.startsWith(e.rel + '/'))) openFile(null);
+      if (opened(e)) {
+        // Asked about above.
+        editorGuard.dirty = false;
+        openFile(null);
+      }
     }
   };
 
@@ -168,18 +225,20 @@ function TreeDir({ rel, depth, open: initialOpen, selected }: { rel: string; dep
             onClick={() => (e.dir ? setOpen((o) => ({ ...o, [e.rel]: !o[e.rel] })) : openFile(e.rel))}
             title={e.rel}
           >
-            <span className="caret">{e.dir ? (open[e.rel] ? '▾' : '▸') : ''}</span>
-            <span className="r-name">
-              {e.dir ? '📁' : '📄'} {e.name}
-            </span>
-            <span className="r-acts" onClick={(ev) => ev.stopPropagation()}>
-              <button className="icon-btn" title="이름 바꾸기" onClick={() => rename(e)}>
-                ✎
-              </button>
-              <button className="icon-btn" title="휴지통으로" onClick={() => remove(e)}>
-                🗑
-              </button>
-            </span>
+            <span className="caret">{e.dir && <Chevron open={!!open[e.rel]} />}</span>
+            <Icon name={e.dir ? 'folder' : 'file'} size={14} />
+            {/* A button, so the keyboard reaches it; its click is the row's. */}
+            <button type="button" className="row-main r-name" aria-expanded={e.dir ? !!open[e.rel] : undefined} aria-current={selected === e.rel || undefined}>
+              {e.name}
+            </button>
+            <MenuButton
+              className="icon-btn row-more"
+              title={`${e.name} 메뉴`}
+              items={[
+                { label: '이름 바꾸기 / 옮기기', icon: 'pencil', onClick: () => void rename(e) },
+                { label: '휴지통으로', icon: 'trash', danger: true, onClick: () => void remove(e) },
+              ]}
+            />
           </div>
           {e.dir && open[e.rel] && <TreeDir rel={e.rel} depth={depth + 1} open selected={selected} />}
         </div>
@@ -246,6 +305,12 @@ function Sessions() {
   const room = state.room;
   const busy = !!room?.activeAgentId || (room?.queue.length ?? 0) > 0;
   const [query, setQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+  const searchRef = useRef<HTMLButtonElement>(null);
+  const endSearch = () => {
+    setQuery('');
+    setSearching(false);
+  };
   const [hits, setHits] = useState<Hit[] | null>(null);
   useEffect(() => {
     const q = query.trim();
@@ -283,13 +348,32 @@ function Sessions() {
     <div className="side-section sessions">
       <div className="side-title">
         대화
-        <button className="icon-btn" title="새 대화 (Ctrl+N)" disabled={busy} onClick={() => act('session.new')}>
-          ＋
-        </button>
+        <span className="side-acts">
+          <button ref={searchRef} className={`icon-btn${searching ? ' on' : ''}`} title="모든 대화에서 찾기" aria-label="모든 대화에서 찾기" aria-expanded={searching} onClick={() => (searching ? endSearch() : setSearching(true))}>
+            <Icon name="search" />
+          </button>
+          <button className="icon-btn" title="새 대화 (Ctrl+N)" aria-label="새 대화" disabled={busy} onClick={() => act('session.new')}>
+            <Icon name="plus" />
+          </button>
+        </span>
       </div>
-      <div className="session-search">
-        <input className="inp" placeholder="대화 검색" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setQuery('')} />
-      </div>
+      {searching && (
+        <div className="session-search">
+          <input
+            className="inp"
+            autoFocus
+            placeholder="모든 대화에서 찾기"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== 'Escape') return;
+              e.preventDefault();
+              endSearch();
+              searchRef.current?.focus();
+            }}
+          />
+        </div>
+      )}
       {hits && (
         <div className="search-hits">
           {hits.length === 0 && <div className="hint">찾은 게 없어요</div>}
@@ -317,19 +401,19 @@ function Sessions() {
             title={`${x.title}\n메시지 ${x.count}개`}
             onClick={() => x.id !== sessions.activeId && act('session.switch', { id: x.id })}
           >
-            <span className="s-title">{x.title}</span>
+            <button type="button" className="row-main s-title" aria-current={x.id === sessions.activeId || undefined}>
+              {x.title}
+            </button>
             <span className="s-meta">{ago(x.updatedAt)}</span>
-            <span className="s-acts" onClick={(e) => e.stopPropagation()}>
-              <button className="icon-btn" title="이름 바꾸기" onClick={() => rename(x.id, x.title)}>
-                ✎
-              </button>
-              <button className="icon-btn" title="Markdown으로 내보내기" onClick={() => void exportConversation(act, x.id)}>
-                ⤓
-              </button>
-              <button className="icon-btn" title="삭제" onClick={() => remove(x.id, x.title)}>
-                🗑
-              </button>
-            </span>
+            <MenuButton
+              className="icon-btn row-more"
+              title={`${x.title} 메뉴`}
+              items={[
+                { label: '이름 바꾸기', icon: 'pencil', onClick: () => void rename(x.id, x.title) },
+                { label: 'Markdown으로 내보내기', icon: 'download', onClick: () => void exportConversation(act, x.id) },
+                { label: '삭제', icon: 'trash', danger: true, onClick: () => void remove(x.id, x.title) },
+              ]}
+            />
           </div>
         ))}
       </div>
